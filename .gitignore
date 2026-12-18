@@ -1,0 +1,26 @@
+
+# Node.js
+node_modules/
+.next/
+*.tsbuildinfo
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Deployment
+.vercel/
+
+# Operating system
+.DS_Store
+
+# Logs
+*.log

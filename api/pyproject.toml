@@ -1,0 +1,10 @@
+[project]
+name = "api"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi[standard]>=0.168.3",
+    "livekit-api>=2.0.1",
+    "opentelemetry-instrumentation-fastapi>=0.67b2",
+    "opentelemetry-sdk>=1.46.2",
+]
