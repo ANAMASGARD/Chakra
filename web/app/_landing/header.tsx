@@ -1,9 +1,9 @@
 import { Show, UserButton } from "@clerk/nextjs";
 import Image from "next/image";
 import { Suspense } from "react";
+import { ShineLink } from "@/components/shine";
 import styles from "./landing.module.css";
 import { MobileMenu } from "./mobile-menu";
-import { ShineLink } from "./shine-link";
 
 const links = [
   { href: "#how-it-works", label: "How it works" },

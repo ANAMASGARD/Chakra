@@ -1,20 +1,13 @@
 import { Show } from "@clerk/nextjs";
-import { DM_Sans, Marcellus } from "next/font/google";
 import Image from "next/image";
 import { Suspense } from "react";
+import { ShineLink } from "@/components/shine";
 import { DASHBOARD_PATH } from "@/lib/routes";
 import { LandingHeader } from "./_landing/header";
 import styles from "./_landing/landing.module.css";
 import { Overview } from "./_landing/overview";
-import { ShineLink } from "./_landing/shine-link";
 import { TechnologyStrip } from "./_landing/technology-strip";
-
-const sans = DM_Sans({ subsets: ["latin"] });
-const display = Marcellus({
-  weight: "400",
-  subsets: ["latin"],
-  variable: "--font-display",
-});
+import { display, sans } from "./fonts";
 
 export const metadata = { title: "Chakra | AI voice interviews" };
 

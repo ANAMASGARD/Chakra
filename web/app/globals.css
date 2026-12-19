@@ -128,3 +128,75 @@
     @apply font-sans;
   }
 }
+
+/* Include the dashboard's portaled menus and dialogs in its theme. */
+:root:has([data-recruiter]) {
+  --background: #f7f8fa;
+  --foreground: #151619;
+  --card: #fff;
+  --card-foreground: var(--foreground);
+  --popover: var(--card);
+  --popover-foreground: var(--foreground);
+  --primary: #0066cc;
+  --primary-foreground: #fff;
+  --muted: #f6f7f8;
+  --muted-foreground: #60636a;
+  --accent: #e0f1ff;
+  --accent-foreground: #075fac;
+  --secondary: var(--accent);
+  --secondary-foreground: var(--accent-foreground);
+  --border: #e6e8eb;
+  --input: #dadde2;
+  --ring: #0072e5;
+  --sidebar: var(--card);
+  --sidebar-foreground: var(--foreground);
+  --sidebar-accent: var(--muted);
+  --sidebar-accent-foreground: var(--foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+  --selection: #006edc;
+  --chart-1: #0072e5;
+  --chart-2: #a5efae;
+  --chart-3: #eda9ef;
+  --chart-4: #ffb076;
+  --indigo: var(--primary);
+  --tangerine: #a2460c;
+  --mint: #08704e;
+  --violet: #8545a0;
+  --logo-filter: none;
+  --plot-tint: #e7f2ff;
+  --insight: #f0f5ff;
+  --pink: #f79cff;
+  --positive: #b9f9c1;
+  --negative: #ffcbab;
+}
+
+:root.dark:has([data-recruiter]) {
+  color-scheme: dark;
+  --background: #101114;
+  --foreground: #f4f6fa;
+  --card: #181a1f;
+  --primary: #7dbcff;
+  --primary-foreground: #082447;
+  --muted: #22252c;
+  --muted-foreground: #afb5c0;
+  --accent: #1a3552;
+  --accent-foreground: #a7d3ff;
+  --border: #31353e;
+  --input: #484e5c;
+  --ring: #84bfff;
+  --sidebar: #13151a;
+  --chart-1: #439fff;
+  --chart-2: #65d196;
+  --chart-3: #d587f3;
+  --chart-4: #fd9c66;
+  --tangerine: #ffb47a;
+  --mint: #68dfbd;
+  --violet: #d29bff;
+  --logo-filter: invert(1);
+  --plot-tint: #1d3551;
+  --insight: #1b2a42;
+  --pink: #ec98fe;
+  --positive: #7ce394;
+  --negative: #ffae7c;
+}

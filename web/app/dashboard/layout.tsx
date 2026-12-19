@@ -1,9 +1,21 @@
 import { auth } from "@clerk/nextjs/server";
+import { connection } from "next/server";
 import { Suspense } from "react";
+import { Dashboard } from "./dashboard";
+import styles from "./dashboard.module.css";
+import { sampleWorkspace } from "./sample-workspace";
+
+export const metadata = { title: "Recruiter dashboard | Chakra" };
 
 async function ProtectedDashboard({ children }: { children: React.ReactNode }) {
   await auth.protect();
-  return children;
+  await connection();
+  const today = new Date().toISOString().slice(0, 10);
+  return (
+    <div data-recruiter="" className={styles.shell}>
+      <Dashboard initial={sampleWorkspace(today)}>{children}</Dashboard>
+    </div>
+  );
 }
 
 export default function DashboardLayout({

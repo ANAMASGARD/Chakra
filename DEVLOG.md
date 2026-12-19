@@ -105,6 +105,25 @@ The homepage at `/` now explains the first-round interview process for recruiter
 
 **Verification.** The production build and `npm run lint -- app/page.tsx app/_landing` passed in `web/`. Browser checks covered desktop and mobile layouts, Clerk sign-in and sign-up forms, keyboard navigation, and reduced motion. The signed-in layout was checked with a test fixture. Full lint still reports existing errors in shared components, a hook, and generated Next.js output.
 
+### 4. Recruiter dashboard UI (2026-12-19)
+
+Replaced the dashboard placeholder with six routes under the existing Clerk-protected layout. The sidebar collapses on desktop and opens as a drawer on mobile. Recruiters can search interviews and candidates with `/`, `Ctrl+K` or `⌘K`.
+
+| Route | Recruiter workflow |
+| --- | --- |
+| `/dashboard` | Check upcoming interviews, scores awaiting review, recent activity and the funnel from invitation through advancement. |
+| `/dashboard/candidates` | Add a candidate to an active interview, search by name or role, filter by stage, sort by score, page through results and export the filtered list as CSV. |
+| `/dashboard/interviews` | Set the role, duration and rubric. Save drafts, activate, edit, duplicate, pin, pause, resume, archive or restore interviews. Open the candidate list for a role. |
+| `/dashboard/analytics` | Compare invitations, completions and average duration over 7 or 14 days. Inspect conversion and completion rates. Select **Candidates advanced** to see who advanced. |
+| `/dashboard/reviews` | Check a rubric score against a timestamped sample answer and mark the interview reviewed. Missing transcript evidence is flagged as insufficient. |
+| `/dashboard/settings` | Manage the Clerk profile and choose light or dark mode. The browser remembers the theme. |
+
+**Data boundary.** The six views share one typed sample workspace. Adding a candidate or marking an interview reviewed updates the relevant lists and metrics as the recruiter navigates. Reloading resets those changes. The preview sends no invitations and makes no hiring decisions.
+
+**UI components.** The dashboard uses shadcn/ui, Recharts for trends, Dashboardcn for the funnel and progress bars, and Bklit UI for the gauge. The landing page and dashboard share the same shine effect for primary actions.
+
+**Verification.** The production build, TypeScript and changed-file lint passed. Full lint still reports pre-existing errors in shared components, a hook and local build output. Browser checks with a mock recruiter covered desktop and mobile navigation, keyboard shortcuts, filters, CSV export, review updates and theme persistence. Signed-out requests to the protected workspace redirected to Clerk. The retired Jobs, Offers, Feedback and AI Insights URLs returned 404.
+
 ---
 
 ## Repository map (agent quick reference)
@@ -114,6 +133,10 @@ The homepage at `/` now explains the first-round interview process for recruiter
 | `web/` | Next.js 16 App Router, Clerk, Drizzle, health routes |
 | `web/app/page.tsx`, `web/app/_landing/` | Homepage, navigation, sample scorecard, and landing page styles |
 | `web/public/landing/` | Chakra wordmark, hero ornament, and technology logos |
+| `web/app/dashboard/` | Protected recruiter routes, sidebar, forms, dialogs and shared workspace state |
+| `web/app/dashboard/workspace.ts`, `sample-workspace.ts` | Interview and candidate types, derived metrics and fictional records |
+| `web/components/ui/`, `web/components/charts/`, `web/components/shine.tsx` | Shared controls, charts and primary actions |
+| `web/public/dashboard/` | Sample candidate portraits |
 | `api/` | FastAPI stub (`GET /api/health` only) — planned owner of tokens, consent, reports |
 | `agent/` | LiveKit agent (Python) — voice pipeline |
 | `neon.ts` | Neon IaC (buckets, branch policy); `neon deploy` at repo root |
@@ -138,7 +161,8 @@ The homepage at `/` now explains the first-round interview process for recruiter
 | --- | --- |
 | `fdebe78` | Clerk auth UI, dashboard redirect, proxy, shadcn |
 | `2633955` | Neon link, `neon.ts`, Drizzle, health routes, README Neon section |
-| `feat(web): build the Chakra landing page` | Responsive homepage, Clerk account actions, and interactive sample scorecard |
+| `7c651a2` | Responsive homepage, Clerk account actions, and interactive sample scorecard |
+| `feat(web): build the Chakra recruiter dashboard` | Recruiter navigation, interviews, candidate pipeline, reviews, analytics and settings |
 
 Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
@@ -146,8 +170,8 @@ Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
 ## Not done yet (intentional gaps)
 
-- **Recruiter dashboard** — the landing page links to the protected route, which is still a placeholder.
-- **Interview reports** — the homepage scorecard uses local examples. Live scoring and transcript verification still need the interview and reporting APIs.
+- **Recruiter data** — connect the workspace to authorized FastAPI endpoints for interviews, candidates, invitations and review decisions. Persist changes and derive analytics from recorded events.
+- **Interview reports** — the homepage scorecard and dashboard reviews use local examples. Live scoring and transcript verification still need the interview and reporting APIs.
 - **FastAPI ↔ Clerk verification**, room tokens, interview state, checkpoints, reports (per `AGENTS.md`).
 - **LiveKit agent** end-to-end with Gnani stack in production room.
 - **Production Vercel** env: copy Neon + Clerk vars; no secrets in repo.
