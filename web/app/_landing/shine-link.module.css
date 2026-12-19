@@ -1,0 +1,70 @@
+.link {
+  --shine: linear-gradient(90deg, #131313, #0a2156 33%, #bed2ff 66%, #ff8717);
+  --shade: #08163880;
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  overflow: hidden;
+  justify-content: center;
+  align-items: center;
+  border-radius: 999px;
+  padding: 0.7em 1.35em;
+  line-height: 1.35;
+  white-space: nowrap;
+  background: linear-gradient(#35394e, #171928);
+  color: white;
+  box-shadow: inset 0 0 9px #ffffff73;
+}
+
+.link[data-variant="light"] {
+  --shine: linear-gradient(90deg, #a5bbfc, #d5e2ff, #ffa133);
+  --shade: transparent;
+  background: linear-gradient(white, #f1f2f6);
+  color: #1f2135;
+  box-shadow: inset 0 0 9px #00000014;
+}
+
+.link::before,
+.link::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+.link::before {
+  width: 200%;
+  background: var(--shine);
+  transform: translateX(-37.5%);
+}
+
+.link::after {
+  border-radius: inherit;
+  background: radial-gradient(ellipse 58% 65%, var(--shade) 55%, transparent);
+  box-shadow: inset 0 0 12px 2px #ffffff9c;
+}
+
+.link:is(:hover, :focus-visible, :active)::before,
+.link:is(:hover, :focus-visible, :active)::after {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .link::before {
+    transform: translateX(0);
+    transition:
+      transform 500ms ease-out,
+      opacity 400ms ease;
+  }
+
+  .link::after {
+    transition-duration: 400ms;
+  }
+
+  .link:is(:hover, :focus-visible, :active)::before {
+    transform: translateX(var(--shine-shift, -37.5%));
+  }
+}

@@ -1,0 +1,114 @@
+.strip {
+  padding-top: var(--strip-gap);
+  color: #666;
+}
+
+.strip h2 {
+  text-align: center;
+  font-size: clamp(0.7rem, 1vw, 1.1rem);
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.viewport {
+  max-width: 102rem;
+  margin: 1.35em auto 0;
+  padding-block: 1.1em;
+  overflow: clip;
+  mask-image: linear-gradient(
+    90deg,
+    transparent,
+    black 9%,
+    black 91%,
+    transparent
+  );
+}
+
+/* Each copy spans at least the viewport. Moving by one copy keeps the seam invisible. */
+.track {
+  display: flex;
+  width: max-content;
+  min-width: 200%;
+  animation: scroll-left 34s linear infinite;
+}
+
+@keyframes scroll-left {
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+.track ul {
+  flex: 1 0 auto;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(clamp(9rem, 16vw, 14rem), 1fr);
+  place-items: center;
+}
+
+.track li {
+  position: relative;
+  max-width: min(100%, clamp(6.5rem, 12vw, 9.5rem));
+}
+
+.track img {
+  position: relative;
+  height: auto;
+  filter: grayscale(1);
+  opacity: 0.5;
+  transition: opacity 180ms ease;
+}
+
+.track li::before {
+  content: "";
+  position: absolute;
+  inset: -1.25rem -1.5rem;
+  background: radial-gradient(ellipse, #b2a5ff59, transparent 70%);
+  opacity: 0;
+  transition: opacity 180ms ease;
+  pointer-events: none;
+}
+
+.track li:is(:hover, :active) img,
+.track li:is(:hover, :active)::before {
+  opacity: 1;
+  filter: none;
+}
+
+@media (min-width: 64rem) and (min-aspect-ratio: 5 / 3) {
+  .viewport {
+    margin-top: 0.4em;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .track ul[aria-hidden="true"] {
+    display: none;
+  }
+
+  .viewport {
+    mask-image: none;
+  }
+
+  .track {
+    animation: none;
+    min-width: 0;
+    width: 94%;
+    margin: auto;
+  }
+
+  .track ul {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 1.5rem;
+    flex: 1;
+    min-width: 0;
+  }
+
+  @media (max-width: 48rem) {
+    .track ul {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+}
