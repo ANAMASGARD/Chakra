@@ -10,6 +10,7 @@ const links = [
   { href: "#scorecards", label: "Scorecards" },
   { href: "#candidates", label: "Candidates" },
   { href: "#faq", label: "FAQs" },
+  { href: "/architecture", label: "Architecture" },
 ];
 
 function GuestLinks() {

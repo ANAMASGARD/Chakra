@@ -327,6 +327,16 @@ The local rehearsal used a separate database on the app served at port 3100. Its
 
 ---
 
+### 16. Make the interview design visible (2026-12-20)
+
+The homepage now links to [the architecture article](web/app/architecture/page.tsx) on desktop and mobile. We separated the live audio path from the saved interview state to explain why a refresh keeps the deadline. The article also shows why an unconfirmed final answer goes to manual review. The [README](README.md) includes four screenshots from local Chromium with synthetic data.
+
+- Chromium checked navigation at 375, 1024 and 1440 pixels, keyboard access, consent gating and an invalid invitation in a fresh browser context. FastAPI health returned OK. No live voice room was started.
+- Web lint, 12 tests and production build passed. The agent CLI and 38 tests passed. API lint and 93 tests passed on disposable pgvector. The opt-in synthetic embedding test passed separately.
+- In this run 24 clients made 2,000 successful requests across 1,000 synthetic sessions at 222.9 requests/s. Transcript updates took 93.0 ms at p50 and 226.8 ms at p95. Heartbeats took 93.4 ms at p50 and 219.1 ms at p95. These timings cover FastAPI and Postgres only. The 10,000-call estimate remains a projection.
+
+---
+
 ## Repository map (agent quick reference)
 
 | Path | Role |
@@ -409,7 +419,7 @@ Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 - Production export is active. Check stored registration spans in Tempo, query the health counter in Prometheus and validate the imported dashboard with read access. Verify the new follow-up behavior and voice metrics during a separately authorized hosted interview.
 - A recording check found avatar mouth movement during the four interviewer turns. Mixed audio leaves precise lip sync uncertain. Hosted checks still need to cover personalized retrieval, both voices, Hindi speech, worker replacement, reconnection and the new player together.
 - Compare the new scores with human-reviewed examples, including paraphrases, adversarial responses and equivalent answers across languages. Measure the new voice latency distribution and live concurrency separately from the API simulation.
-- The GitHub repository is private. Confirm evaluator access, review the README and system design, and prepare a shareable 3–5 minute walkthrough featuring a real interview before sending the submission.
+- The GitHub repository is private. Confirm evaluator access and prepare a shareable 3–5 minute walkthrough featuring a real interview before sending the submission.
 - Plan versioned migrations for the FastAPI schema and the separate Drizzle schema before evolving production data.
 
 ---

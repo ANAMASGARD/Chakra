@@ -42,3 +42,5 @@ next-env.d.ts
 
 # Materialized by the devices script
 /public/vision/
+
+!.env.example

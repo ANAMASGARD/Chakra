@@ -42,7 +42,9 @@ export function MobileMenu({ links }: MobileMenuProps) {
               render={<a href={href}>{label}</a>}
               className="border-t py-3 text-lg focus-visible:outline-2 focus-visible:outline-indigo-800"
               onClick={() => {
-                destination.current = document.querySelector(href);
+                destination.current = href.startsWith("#")
+                  ? document.querySelector(href)
+                  : null;
               }}
             />
           ))}

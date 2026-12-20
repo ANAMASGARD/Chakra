@@ -1,51 +1,109 @@
 # Chakra
 
-An AI-powered voice interviewer platform for conducting structured technical interviews.
+**First-round voice interviews in English and Hindi.** Set a role, a time limit and a rubric. Share one link. When you review a score, jump straight to the answer that earned it. Your team decides who moves forward.
 
-## Tech Stack
+[Open Chakra](https://chakra.superacharya.com/) · [Read the architecture article](https://chakra.superacharya.com/architecture) · [Run locally](#run-locally) · [Developer log](DEVLOG.md)
 
-| Technology | Purpose |
-|---|---|
-| Next.js | Frontend |
-| TypeScript | Type safety |
-| Tailwind CSS | Styling |
-| FastAPI | Backend |
-| LiveKit Agents | AI agent framework |
-| Gnani Prisma | Speech-to-text |
-| GPT-6 Luna | Language model |
-| Gnani Timbre | Text-to-speech |
-| Simli | Optional video interviewer |
-| Silero VAD | Voice activity detection |
-| OpenTelemetry | Observability |
+[![Chakra homepage with links to the sample scorecard and architecture](docs/screenshots/home.png)](https://chakra.superacharya.com/)
 
-## Project Structure
+## Try a three-minute interview
 
-- web/ — Next.js application
-- api/ — FastAPI backend
-- agent/ — LiveKit voice agent
+1. In [Interviews](https://chakra.superacharya.com/dashboard/interviews), choose **General** and set the role to **Backend Engineer**. Ask “How would you investigate a slow search endpoint?” Use one criterion, “Identify the bottleneck and explain how to verify the fix.”
+2. Open the invitation in a separate browser profile. Verify your email and choose **Transcript only** for a first run. Consent comes before device setup. Try a vague answer, interrupt a follow-up, then refresh. The original deadline should stay the same.
+3. Open [Reviews](https://chakra.superacharya.com/dashboard/reviews). Follow a timestamp to the candidate’s words. If the evidence is too thin, the skill stays unscored.
 
-## Deployments
+| Candidate consent | What a reviewer can check |
+| --- | --- |
+| ![AI disclosure, voice selection and recording choices before the device check](docs/screenshots/consent.png) | [![Sample scorecard showing the testing question, answer at 04:02 and scoring rationale](docs/screenshots/scorecard.png)](https://chakra.superacharya.com/#scorecards) |
 
-[Chakra](https://chakra.superacharya.com) runs on the `chakra-web` Vercel project. The Next.js app forwards `/api/v1/*` to `chakra-api` using the build-time `CHAKRA_API_URL` setting. FastAPI exposes a [health check](https://chakra-api.vercel.app/api/health). See the [API guide](api/README.md) for the database, file processing and Resend setup.
+Screenshots come from local Chromium. The invitation uses synthetic data and the interactive scorecard uses a fictional interview.
 
-The projects use `web/` and `api/` as their respective root directories. Run manual Vercel deployments from the repository root, selecting the project with `--project chakra-web` or `--project chakra-api`. Run `vercel deploy --dry --project <project>` to review files before uploading.
+## Architecture
 
-## Voice interviews
+[Read the full article at `/architecture`](https://chakra.superacharya.com/architecture) · [Page source](web/app/architecture/page.tsx) · [Recovery protocol](api/README.md#ending-an-interview-safely)
 
-The [architecture page](https://chakra.superacharya.com/architecture) shows the live path, recovery and a capacity projection. After invitation verification, the candidate chooses transcript only, audio or screen with a webcam inset and both voices. The recruiter can open the resulting evidence in [Reviews](https://chakra.superacharya.com/dashboard/reviews).
+[![System diagram showing access, two-way live audio and the path from saved turns to recruiter review](docs/screenshots/architecture.png)](https://chakra.superacharya.com/architecture)
 
-FastAPI owns the interview clock, consent, dispatch, turn history and reports. The named `chakra` worker runs separately on LiveKit Cloud. Private recordings go to Cloudflare R2. See the [voice setup and verification guide](api/README.md#voice-worker-and-recording) before starting a room.
+**Why separate audio from interview state?** Next.js forwards `/api/v1/*` to FastAPI. The browser streams audio directly through LiveKit. The named `chakra` worker uses Silero for speech detection, Gnani Prisma for transcription, GPT-6 Luna for follow-ups and Gnani Timbre for speech. Neon Postgres keeps the rubric, deadline, topic and completed turns across reconnects.
 
-Mateo uses the Gnani Avinash voice by default. Zahra uses Shivani. Candidates can speak English or Hindi. An optional, separate consent allows Simli to animate Chakra’s spoken questions. Choosing **Voice only** closes interviewer video for the rest of the attempt and restores the audio-reactive orb. The selected voice, timer and recording choice stay the same. Pausing shuts down capture and conversation while the timer keeps running.
+**Why wait before grading?** We found that clicking End could block the last answer from being saved. Capture now stops immediately. The worker has up to 15 seconds to confirm the saved turn count. Without confirmation, a human reviews the transcript. [How we reproduced it](docs/research/final-turn.md)
 
-## Neon (database)
+**What counts as evidence?** Background documents can guide questions. Only completed candidate answers can support scores. FastAPI checks the exact quote, speaker and timestamp. A second pass of the same model grades the cited evidence without seeing the first grade. Disagreements stay unscored. [Scoring rules](api/evidence.py)
 
-- **Project:** Chakra (`lingering-recipe-13505170`), branch `production` (see git-ignored `.neon`).
-- **IaC:** `neon.ts` at the repo root (`uploads` object-storage bucket). Apply with `npx neon@latest deploy` from the repo root.
-- **Env:** `npx neon@latest env pull --file web/.env.local` merges Neon vars into the Next.js app (Clerk keys stay in the same file).
-- **ORM:** Drizzle (`drizzle-orm@rc`) in `web/` with Neon HTTP driver (`@neondatabase/serverless`). Schema in `web/db/schema.ts`; push with `cd web && npm run db:push`.
-- The local probes `GET /api/health/db` and `GET /api/health/storage` write test data. They are disabled on Vercel.
+**What would 10,000 calls require?** Current polling and heartbeat intervals imply about 6,000 requests per second before new joins and turn saves. That’s a projection. Our [local test](api/test_capacity.py) exercised 1,000 synthetic sessions with 24 clients and excluded live media and providers. [Monitoring and load checks](api/README.md#monitoring-and-load-checks)
 
-**Cursor:** Neon MCP in `.cursor/mcp.json` (`https://mcp.neon.tech/mcp`). Reload MCP and complete OAuth when prompted.
+## Run locally
 
-Optional Neon agent skills (not in this repo): `neon skills -y -a cursor -s neon -s neon-postgres` — see [Neon agent tooling](https://neon.com/docs/ai/ai-agents-tools.md).
+Use the GitHub CLI, Node.js 22+ with npm, Python 3.12+, [uv](https://docs.astral.sh/uv/) and PostgreSQL with pgvector. Use development credentials and a separate LiveKit project so the local worker cannot pick up production interviews.
+
+### 1. Install and configure
+
+```bash
+gh repo clone ANAMASGARD/Chakra
+cd Chakra
+cp -n web/.env.example web/.env.local
+cp -n api/.env.example api/.env.local
+cp -n agent/.env.example agent/.env.local
+(cd web && npm ci)
+(cd api && uv sync --locked)
+(cd agent && uv sync --locked && uv run --locked python -m livekit.agents download-files)
+```
+
+Fill in the local files. For just the homepage, sample scorecard and architecture, configure Clerk and run the web command below.
+
+| File | What to set |
+| --- | --- |
+| [web/.env.local](web/.env.example) | Clerk development publishable and secret keys. The API defaults to `http://127.0.0.1:8000`. |
+| [api/.env.local](api/.env.example) | Same Clerk publishable key, local web origin, database URLs, Resend key and verified sender for codes, OpenAI key and LiveKit credentials. Generate separate values for `OTP_SECRET`, `CRON_SECRET` and `CHAKRA_WORKER_SECRET` with `openssl rand -hex 32` each time. |
+| [agent/.env.local](agent/.env.example) | Same LiveKit credentials and worker secret, Gnani and OpenAI keys. Keep `CHAKRA_INTERNAL_API_URL` pointed at FastAPI. |
+
+For a local database with Docker, run the following and set **both** database URLs in the API file to `postgresql://postgres:chakra_dev@127.0.0.1:55432/chakra`. With Neon, use the pooled and direct URLs of a development branch instead.
+
+```bash
+docker run -d --name chakra-dev -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_DB=chakra -e POSTGRES_PASSWORD=chakra_dev pgvector/pgvector:pg17
+```
+
+Optional features need extra credentials. Use the API’s `AWS_*` settings for a private `uploads` bucket for personalized interviews, `R2_*` for recordings and the worker’s `SIMLI_API_KEY` for avatar video. [Storage, webhooks and deployment](api/README.md#voice-worker-and-recording)
+
+### 2. Start the services
+
+Once Postgres is ready, initialize the interview schema from the repository root.
+
+```bash
+(cd api && uv run --locked python database.py)
+```
+
+Run each line in a separate terminal from the repository root.
+
+```bash
+cd api && uv run --locked fastapi dev main.py
+cd api && uv run --locked python processing.py
+cd agent && uv run --locked python agent.py dev
+cd web && npm run dev
+```
+
+Check [API health](http://127.0.0.1:8000/api/health) for `{"status":"ok"}`. Open [localhost:3000](http://localhost:3000), [Interviews](http://localhost:3000/dashboard/interviews) or [the architecture article](http://localhost:3000/architecture). The processor handles retries and cleanup. Live calls can use paid provider credits.
+
+### 3. Run the tests
+
+Use a **separate disposable database**. The first two commands assume the Docker container above and create a fresh test database once.
+
+```bash
+docker exec chakra-dev createdb -U postgres chakra_test
+export TEST_DATABASE_URL=postgresql://postgres:chakra_dev@127.0.0.1:55432/chakra_test
+(cd api && uv run --locked ruff check && uv run --locked python -m pytest -q)
+(cd agent && uv run --locked python agent.py --help && uv run --locked python -m unittest -q)
+(cd web && npm run lint && npm test && npm run build)
+```
+
+Set `TEST_OPENAI_EMBEDDINGS=1` for the paid synthetic retrieval test. Set `CHAKRA_LOAD_SESSIONS=1000` to repeat the larger API simulation. [Live verification checklist](api/README.md#verify)
+
+<details>
+<summary>Deployment and database notes</summary>
+
+Vercel serves [Chakra](https://chakra.superacharya.com) from `web/` in `chakra-web` and [FastAPI](https://chakra-api.vercel.app/api/health) from `api/` in `chakra-api`. Build the web project with `CHAKRA_API_URL=https://chakra-api.vercel.app`. LiveKit Cloud runs the voice worker. Follow the [coordinated rollout order](api/README.md#ending-an-interview-safely) when changing the worker protocol.
+
+[neon.ts](neon.ts) defines the uploads bucket. FastAPI owns the [interview schema](api/schema.sql). The [Drizzle schema](web/db/schema.ts) is separate. The local web database and storage probes write test data and are disabled on Vercel.
+
+</details>
