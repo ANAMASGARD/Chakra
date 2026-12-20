@@ -3,7 +3,7 @@
 import hmac
 import os
 import secrets
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -116,6 +116,12 @@ def avatar_allowed(a):
     return a["snapshot"].get("avatar", False) and not a["checkpoint"].get("voiceOnly")
 
 
+def finalizing(a):
+    # ended_at closes media, start, join and dispatch. Only the current writer
+    # can retain a short, non-renewable lease after that point.
+    return a["ended_at"] is not None and a["lease_until"] is not None
+
+
 def state(db, a):
     rec = (
         None
@@ -141,11 +147,14 @@ def state(db, a):
         "waivers": a["snapshot"]["waivers"],
         "recording": a["recording"],
         "capture": rec and rec["state"],
-        "state": a["state"],
+        "state": "finalizing" if finalizing(a) else a["state"],
+        "cutoff": a["ended_at"],
         "serverTime": now(),
         "deadline": a["deadline"],
         "startedAt": a["started_at"],
-        "agentReady": bool(a["lease_until"] and a["lease_until"] > now()),
+        "agentReady": bool(
+            not a["ended_at"] and a["lease_until"] and a["lease_until"] > now()
+        ),
         "reason": a["reason"],
     }
 
@@ -274,7 +283,7 @@ def issue_access(db, a, response):
 
 
 @public.post("/recover")
-def recover(body: Client, request: Request, response: Response):
+def recover(body: Client, request: Request, response: Response, tasks: BackgroundTasks):
     """Reopen only the attempt matching the verified candidate and invitation."""
     origin(request)
     with transaction() as db:
@@ -285,6 +294,7 @@ def recover(body: Client, request: Request, response: Response):
         ).fetchone()
         if not a:
             return {"attempt": None}
+        a = refresh_end(db, a, tasks)
         require(
             a["client_id"] == body.client
             or (now() - a["seen_at"]).total_seconds() > 16,
@@ -299,9 +309,11 @@ def recover(body: Client, request: Request, response: Response):
 
 
 @public.get("/current")
-def current(request: Request):
+def current(request: Request, tasks: BackgroundTasks, statusOnly: bool = False):
     with transaction() as db:
-        a = candidate(db, request)
+        a = refresh_end(db, candidate(db, request), tasks)
+        if statusOnly:
+            return state(db, a)
         return state(db, a) | {
             "turns": reports.turns(db, a["id"]),
             "candidateName": a["name"],
@@ -385,41 +397,84 @@ def event(db, session, eid, kind, value=None):
     return bool(saved)
 
 
-def pause(db, session):
+def pause(db, session, *, keep_ready=False):
+    # A disconnect can overtake an already completed answer just like End.
+    # Repeated pause signals must not move the last allowed speech boundary.
     db.execute(
-        """UPDATE attempts SET state='paused',ready=false WHERE id=%s AND ended_at IS NULL""",
-        (session,),
+        """UPDATE attempts SET state='paused',ready=ready AND %s,
+            checkpoint=CASE WHEN state='running' THEN checkpoint || jsonb_build_object(
+                'pauseMs', floor(extract(epoch FROM (clock_timestamp()-started_at))*1000)::int)
+                ELSE checkpoint END WHERE id=%s AND ended_at IS NULL""",
+        (keep_ready, session),
     )
     recordings.stop(db, session)
+
+
+DRAIN = timedelta(seconds=15)
 
 
 def finish(db, session, reason):
+    """Freeze media immediately. A normal stop never releases an evaluation."""
     a = db.execute(
-        """UPDATE attempts SET state='finished',ready=false,ended_at=least(now(),deadline),reason=%s,
-        lease_until=NULL WHERE id=%s AND ended_at IS NULL RETURNING started_at,snapshot->>'policy' AS policy""",
-        (reason, session),
+        "SELECT * FROM attempts WHERE id=%s FOR UPDATE", (session,)
     ).fetchone()
-    if not a:
-        return False
+    stop = now()
+    revoked = reason in ("withdrawn", "revoked")
+    if a["ended_at"]:
+        if not finalizing(a):
+            return False
+        if not revoked and a["lease_until"] > stop:
+            return False
+    cutoff = a["ended_at"] or min(stop, a["deadline"] or stop)
+    until = None
+    if not revoked and a["started_at"]:
+        if (
+            not a["ended_at"]
+            and a["lease_until"]
+            and a["lease_until"] > stop
+            and cutoff + DRAIN > stop
+        ):
+            until = cutoff + DRAIN
+            if cutoff == a["deadline"]:
+                reason = "timeout"
+        else:
+            reason = "persistence_timeout"
+            observability.operation(reason)
+    db.execute(
+        """UPDATE attempts SET state='finished',ready=false,ended_at=%s,reason=%s,
+        lease_until=%s WHERE id=%s""",
+        (cutoff, reason, until, session),
+    )
     recordings.stop(db, session)
     db.execute(
-        "UPDATE recordings SET expires_at=a.ended_at+interval '30 days' FROM attempts a WHERE recordings.session_id=a.id AND a.id=%s",
-        (session,),
+        "UPDATE recordings SET expires_at=%s WHERE session_id=%s",
+        (cutoff + timedelta(days=30), session),
     )
-    if a["started_at"] and reason not in ("revoked", "withdrawn"):
-        db.execute(
-            "INSERT INTO evaluation_jobs(session_id) VALUES (%s) ON CONFLICT DO NOTHING",
-            (session,),
-        )
     if reason == "withdrawn":
         db.execute(
             "INSERT INTO consent_events(session_id,policy,scopes) VALUES (%s,%s,%s)",
-            (session, a["policy"] or "voice-v1", Jsonb({"withdrawn": True})),
+            (
+                session,
+                a["snapshot"].get("policy") or "voice-v1",
+                Jsonb({"withdrawn": True}),
+            ),
         )
     if reason == "timeout" and not a["started_at"]:
         observability.operation("start_expired")
     event(db, session, "end", reason)
     return True
+
+
+def refresh_end(db, a, tasks, reason=None):
+    """Also settle timeouts on reads if the original request or worker died."""
+    if reason or (not live(a) and (not a["ended_at"] or finalizing(a))):
+        changed = finish(db, a["id"], reason or "timeout")
+        a.update(
+            db.execute("SELECT * FROM attempts WHERE id=%s", (a["id"],)).fetchone()
+        )
+        if changed:
+            tasks.add_task(recordings.reconcile if finalizing(a) else finalize, a["id"])
+    return a
 
 
 class Signal(Client):
@@ -453,10 +508,7 @@ def signal(body: Signal, request: Request, tasks: BackgroundTasks):
     with transaction() as db:
         a = candidate(db, request, body.client)
         sid = a["id"]
-        if not live(a):
-            if finish(db, sid, "timeout"):
-                tasks.add_task(finalize, sid)
-        else:
+        if live(a):
             db.execute("UPDATE attempts SET seen_at=now() WHERE id=%s", (sid,))
             if body.kind != "pulse" and event(
                 db,
@@ -521,11 +573,10 @@ def signal(body: Signal, request: Request, tasks: BackgroundTasks):
                         (sid, POLICY, Jsonb({"avatar": False})),
                     )
                     db.execute(
-                        """UPDATE attempts SET checkpoint=checkpoint || '{"voiceOnly":true}'::jsonb,
-                            state='paused' WHERE id=%s""",
+                        """UPDATE attempts SET checkpoint=checkpoint || '{"voiceOnly":true}'::jsonb WHERE id=%s""",
                         (sid,),
                     )
-                    recordings.stop(db, sid)
+                    pause(db, sid, keep_ready=True)
                     tasks.add_task(recordings.reconcile, sid)
                 elif body.kind == "repeat":
                     db.execute(
@@ -539,12 +590,11 @@ def signal(body: Signal, request: Request, tasks: BackgroundTasks):
                 and reserve_dispatch(db, a)
             ):
                 tasks.add_task(dispatch, sid, True, a["snapshot"].get("traceparent"))
-        result = state(
-            db,
-            a
-            if body.kind == "pulse" and live(a)
-            else db.execute("SELECT * FROM attempts WHERE id=%s", (sid,)).fetchone(),
-        )
+            if body.kind != "pulse":
+                a.update(
+                    db.execute("SELECT * FROM attempts WHERE id=%s", (sid,)).fetchone()
+                )
+        result = state(db, refresh_end(db, a, tasks))
         if body.kind == "pulse" and body.after is not None:
             result["turns"] = reports.turns(db, sid, after=body.after)
             result["candidateName"] = a["name"]
@@ -560,9 +610,9 @@ def end(body: End, request: Request, tasks: BackgroundTasks):
     origin(request)
     with transaction() as db:
         a = candidate(db, request, body.client)
-        if finish(db, a["id"], "withdrawn" if body.withdraw else "completed"):
-            tasks.add_task(finalize, a["id"])
-    return {"ended": True}
+        return state(
+            db, refresh_end(db, a, tasks, "withdrawn" if body.withdraw else "completed")
+        )
 
 
 def finalize(session):
@@ -578,7 +628,7 @@ def finalize(session):
     reports.evaluate(session)
 
 
-def worker(db, session, request, *, claim=False, finishing=False):
+def worker(db, session, request, *, claim=False, finishing=False, receipt=False):
     require(worker_authorized(request))
     a = db.execute(
         """SELECT a.*,i.status,c.verified_at,c.authorized_at,c.name,
@@ -587,15 +637,22 @@ def worker(db, session, request, *, claim=False, finishing=False):
         JOIN interviews i ON c.interview_id=i.id WHERE a.id=%s FOR UPDATE OF a""",
         (session,),
     ).fetchone()
-    require(a and valid(a) and (live(a) or (finishing and not a["ended_at"])))
+    require(a and valid(a))
     if not claim:
         require(
-            a["lease_until"]
-            and a["lease_until"] > now()
+            a["lease"]
             and hmac.compare_digest(
                 str(a["lease"]), request.headers.get("x-attempt-lease", "")
             )
         )
+        if receipt and a["ended_at"] and not finalizing(a):
+            require(
+                a["reason"] in ("completed", "timeout", "persistence_failed")
+                and a["started_at"]
+            )
+            return a
+        require(a["lease_until"] and a["lease_until"] > now())
+    require(live(a) or (finishing and (not a["ended_at"] or finalizing(a))))
     return a
 
 
@@ -635,6 +692,7 @@ def claim(session: UUID, body: Claim, request: Request):
         ).fetchone()
         return state(db, a) | {
             "lease": lease,
+            "turnCount": turn_count(db, session),
             "setup": a["snapshot"],
             "checkpoint": a["checkpoint"],
             "participant": rooms.identity(session),
@@ -656,9 +714,7 @@ def heartbeat(
         if not live(a) or (
             not a["deadline"] and (now() - a["seen_at"]).total_seconds() > 90
         ):
-            finish(db, session, "timeout")
-            tasks.add_task(finalize, session)
-            return {"state": "finished"}
+            return state(db, refresh_end(db, a, tasks, "timeout"))
         db.execute(
             "UPDATE attempts SET lease_until=now()+interval '15 seconds' WHERE id=%s",
             (session,),
@@ -670,7 +726,7 @@ def heartbeat(
             selected = "pending"
         if previous != selected:
             if previous != "pending":
-                recordings.stop(db, session)
+                pause(db, session, keep_ready=True)
                 tasks.add_task(recordings.reconcile, session)
             route = {
                 "output": selected,
@@ -679,9 +735,7 @@ def heartbeat(
             if selected == "voice":
                 route["voiceOnly"] = True
             a = db.execute(
-                """UPDATE attempts SET checkpoint=checkpoint || %s,
-                      state=CASE WHEN state='running' THEN 'paused' ELSE state END
-                      WHERE id=%s RETURNING *""",
+                """UPDATE attempts SET checkpoint=checkpoint || %s WHERE id=%s RETURNING *""",
                 (Jsonb(route), session),
             ).fetchone()
         if a["ready"] and (now() - a["seen_at"]).total_seconds() > 16:
@@ -695,7 +749,7 @@ def heartbeat(
             and (a["recording"] == "none" or recordings.active(db, session, tasks))
         ):
             db.execute(
-                """UPDATE attempts SET state='running',started_at=coalesce(started_at,now()),
+                """UPDATE attempts SET state='running',checkpoint=checkpoint-'pauseMs',started_at=coalesce(started_at,now()),
                     deadline=coalesce(deadline,now()+%s*interval '1 minute') WHERE id=%s""",
                 (a["snapshot"]["duration"], session),
             )
@@ -746,7 +800,7 @@ class Turn(Model):
 @internal.post("/turns")
 def turn(session: UUID, body: Turn, request: Request):
     with transaction() as db:
-        a = worker(db, session, request)
+        a = worker(db, session, request, finishing=True)
         require(
             a["started_at"]
             and body.start
@@ -770,7 +824,9 @@ def turn(session: UUID, body: Turn, request: Request):
         ).fetchone()
         if not row:
             prior = db.execute(
-                "SELECT * FROM turns WHERE session_id=%s AND turn_id=%s",
+                """SELECT t.*, EXISTS(SELECT 1 FROM attempt_events e
+                 WHERE e.session_id=t.session_id AND e.event_id=t.turn_id||':control'
+                 AND e.kind='control') AS control FROM turns t WHERE session_id=%s AND turn_id=%s""",
                 (session, body.id),
             ).fetchone()
             require(
@@ -780,13 +836,35 @@ def turn(session: UUID, body: Turn, request: Request):
                     prior["complete"],
                     prior["start_ms"],
                     prior["end_ms"],
+                    prior["control"],
                 )
-                == (body.speaker, body.content, body.complete, body.start, body.end),
+                == (
+                    body.speaker,
+                    body.content,
+                    body.complete,
+                    body.start,
+                    body.end,
+                    body.control,
+                ),
                 "Conflicting turn.",
                 409,
             )
             return {"saved": False}
-        require(a["state"] == "running", "Interview paused.", 409)
+        paused_at = a["checkpoint"].get("pauseMs")
+        if paused_at is not None or a["state"] == "paused":
+            require(
+                paused_at is not None and body.end <= paused_at,
+                "Interview paused.",
+                409,
+            )
+        cutoff = a["ended_at"] or a["deadline"]
+        require(
+            cutoff
+            and a["started_at"] + timedelta(milliseconds=body.end) <= cutoff
+            and now() < cutoff + DRAIN,
+            "Turn past cutoff.",
+            422,
+        )
         checkpoint = {
             "topic": body.topic,
             "probes": body.probes,
@@ -812,26 +890,75 @@ def turn(session: UUID, body: Turn, request: Request):
 @internal.post("/finish")
 def worker_end(session: UUID, request: Request, tasks: BackgroundTasks):
     with transaction() as db:
-        a = worker(db, session, request, finishing=True)
-        finish(db, session, "completed" if live(a) else "timeout")
+        a = worker(db, session, request, finishing=True, receipt=True)
+        return state(
+            db, refresh_end(db, a, tasks, "completed" if live(a) else "timeout")
+        )
+
+
+def turn_count(db, session):
+    return db.execute(
+        "SELECT count(*) AS n FROM turns WHERE session_id=%s", (session,)
+    ).fetchone()["n"]
+
+
+class Ack(Model):
+    count: int = Field(ge=0, strict=True)
+    failed: StrictBool = False
+
+
+@internal.post("/ack")
+def acknowledge(session: UUID, body: Ack, request: Request, tasks: BackgroundTasks):
+    with transaction() as db:
+        a = worker(db, session, request, finishing=True, receipt=True)
+        require(a["ended_at"], "Interview still active.", 409)
+        if not body.failed:
+            require(turn_count(db, session) == body.count, "Unconfirmed turns.", 409)
+        if not finalizing(a):
+            require(body.failed == (a["reason"] == "persistence_failed"), status=409)
+            return {"state": "finished"}
+        reason = "persistence_failed" if body.failed else a["reason"]
+        db.execute(
+            "UPDATE attempts SET lease_until=NULL,reason=%s WHERE id=%s",
+            (reason, session),
+        )
+        if not body.failed:
+            db.execute(
+                "INSERT INTO evaluation_jobs(session_id) VALUES (%s) ON CONFLICT DO NOTHING",
+                (session,),
+            )
+        with observability.span(
+            "voice.finalize", a["snapshot"].get("traceparent")
+        ) as span:
+            span.set_attribute(
+                "finalization.duration_ms",
+                int((now() - a["ended_at"]).total_seconds() * 1000),
+            )
+            span.set_attribute("finalization.failed", body.failed)
+    observability.operation("persistence_failed" if body.failed else "finalized")
     tasks.add_task(finalize, session)
-    return {"ended": True}
+    return {"state": "finished"}
 
 
 def maintain():
     with transaction() as db:
-        due = db.execute("""SELECT a.id,i.status,a.ended_at,a.deadline FROM attempts a
+        due = db.execute("""SELECT a.id,i.status,a.ended_at,a.lease_until,a.deadline FROM attempts a
             JOIN candidates c ON a.candidate_id=c.id JOIN interviews i ON c.interview_id=i.id
             WHERE (a.ended_at IS NULL AND (a.deadline<=now() OR i.status='Archived'
              OR (a.deadline IS NULL AND a.seen_at<now()-interval '5 minutes')))
-             OR (a.ended_at IS NOT NULL AND NOT a.closed) LIMIT 25 FOR UPDATE OF a SKIP LOCKED""").fetchall()
+             OR (a.ended_at IS NOT NULL AND (a.lease_until<=now() OR
+                (a.lease_until IS NULL AND NOT a.closed))) LIMIT 25 FOR UPDATE OF a SKIP LOCKED""").fetchall()
         for a in due:
-            if not a["ended_at"]:
-                finish(
-                    db, a["id"], "revoked" if a["status"] == "Archived" else "timeout"
-                )
+            finish(db, a["id"], "revoked" if a["status"] == "Archived" else "timeout")
         db.execute("DELETE FROM attempt_sessions WHERE expires_at<=now()")
-    for a in due:
-        finalize(a["id"])
+        ready = [
+            row["id"]
+            for row in db.execute(
+                "SELECT id FROM attempts WHERE id=ANY(%s) AND ended_at IS NOT NULL AND lease_until IS NULL",
+                ([a["id"] for a in due],),
+            )
+        ]
+    for session in ready:
+        finalize(session)
     recordings.cleanup()
     reports.evaluate()

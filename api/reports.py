@@ -39,6 +39,8 @@ def evaluate(session=None):
             """UPDATE evaluation_jobs SET lease=gen_random_uuid(),state='running',
           available_at=now()+interval '2 minutes',attempts=attempts+1 WHERE session_id=(
           SELECT session_id FROM evaluation_jobs WHERE state IN ('pending','running') AND available_at<=now()
+          AND EXISTS (SELECT 1 FROM attempts a WHERE a.id=evaluation_jobs.session_id
+              AND a.ended_at IS NOT NULL AND a.lease_until IS NULL AND a.reason IN ('completed','timeout'))
           AND (%s::uuid IS NULL OR session_id=%s) ORDER BY available_at FOR UPDATE SKIP LOCKED LIMIT 1)
           RETURNING *""",
             (session, session),
@@ -104,13 +106,15 @@ def retry(session: UUID, owner: Owner, tasks: BackgroundTasks):
 
 
 @router.get("/attempts/{session}/report")
-def report(session: UUID, owner: Owner):
+def report(session: UUID, owner: Owner, tasks: BackgroundTasks):
+    from attempts import finalizing, refresh_end
+
     with transaction() as db:
-        a = owned(db, session, owner)
+        a = refresh_end(db, owned(db, session, owner), tasks)
         if not a["ended_at"]:
             raise HTTPException(409, "Interview still in progress.")
         data = db.execute(
-            """SELECT j.state,r.skills,d.choice,coalesce(d.revision,0) AS revision
+            """SELECT j.state,j.available_at <= now() AS due,r.skills,d.choice,coalesce(d.revision,0) AS revision
             FROM evaluation_jobs j LEFT JOIN reports r USING(session_id)
             LEFT JOIN decisions d USING(session_id) WHERE session_id=%s""",
             (session,),
@@ -135,7 +139,11 @@ def report(session: UUID, owner: Owner):
             AND kind IN ('screen','camera','fullscreen','hidden','face','disconnect','reconnect','devices') ORDER BY created_at""",
             (session,),
         ).fetchall()
-        return (data or {"state": "incomplete"}) | {
+        if data and data.pop("due") and data["state"] in ("pending", "running"):
+            # Reclaim a committed job if the serverless request was interrupted.
+            # The existing attempt counter fences a second paid invocation.
+            tasks.add_task(evaluate, session)
+        return (data or {"state": "finalizing" if finalizing(a) else "incomplete"}) | {
             "reason": a["reason"],
             "anchors": ANCHORS
             if data and any("verification" in s for s in data["skills"] or [])

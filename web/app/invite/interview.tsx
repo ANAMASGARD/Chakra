@@ -12,6 +12,7 @@ import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ShineButton } from "@/components/shine";
 import { Button } from "@/components/ui/button";
+import { request } from "../dashboard/api";
 import { mergeTurns } from "./captions";
 import type { Framing } from "./framing";
 import s from "./interview.module.css";
@@ -68,17 +69,17 @@ export default function Interview({
     | "live"
     | "paused"
     | "ending"
+    | "saving"
     | "done"
     | "declined"
-  >(() =>
-    resume?.state === "finished"
-      ? "done"
-      : resume
-        ? sessionStorage.getItem(endKey)
-          ? "ending"
-          : "devices"
-        : "consent",
-  );
+  >(() => {
+    if (!resume) return "consent";
+    if (resume.state === "finished") return "done";
+    const prior = sessionStorage.getItem(endKey);
+    if (prior === "withdraw") return "ending";
+    if (resume.state === "finalizing") return "saving";
+    return prior ? "ending" : "devices";
+  });
   const [waivers, setWaivers] = useState<Waivers | undefined>(resume?.waivers);
   const [mode, setMode] = useState<Mode>(resume?.recording ?? "none");
   const [screen, setScreen] = useState<"select" | "preview" | "confirmed">(
@@ -127,8 +128,9 @@ export default function Interview({
       setBusy(true);
       void send(reason)
         .then((data) => {
+          setAttempt((a) => a && { ...a, ...data });
           if (data.state === "finished") setPhase("done");
-          else setAttempt((a) => a && { ...a, ...data });
+          if (data.state === "finalizing") setPhase("saving");
         })
         .catch(() => {
           setError("Reconnect to confirm the pause.");
@@ -196,9 +198,11 @@ export default function Interview({
       try {
         const data = await send("pulse");
         if (disposed || guard.current) return;
-        if (data.state === "finished") {
+        if (data.state === "finished" || data.state === "finalizing") {
+          guard.current = true;
           devices.close();
-          setPhase("done");
+          setAttempt(data);
+          setPhase(data.state === "finished" ? "done" : "saving");
           return;
         }
         if (data.capture === "failed") {
@@ -261,21 +265,22 @@ export default function Interview({
       document.removeEventListener("visibilitychange", visibility);
     };
   }, [phase, devices, pause, send, waivers, mode]);
-  const active = phase !== "done" && phase !== "ending";
+  const ending = phase === "ending" || phase === "saving";
+  const active = phase !== "done" && !ending;
+  const finish = useCallback(() => {
+    guard.current = true;
+    devices.close();
+    setError("");
+    setPhase("ending");
+    if (document.fullscreenElement)
+      void document.exitFullscreen().catch(() => {});
+  }, [devices]);
   useEffect(() => {
     if (!attempt?.deadline || !active) return;
     const ms = Date.parse(attempt.deadline) - Date.parse(attempt.serverTime);
-    const timer = setTimeout(
-      () => {
-        guard.current = true;
-        devices.close();
-        setPhase("done");
-        void send("pulse").catch(() => {});
-      },
-      Math.max(0, ms),
-    );
+    const timer = setTimeout(finish, Math.max(0, ms));
     return () => clearTimeout(timer);
-  }, [attempt?.deadline, attempt?.serverTime, active, devices, send]);
+  }, [attempt?.deadline, attempt?.serverTime, active, finish]);
   async function end(withdraw = false) {
     if (
       !window.confirm(
@@ -286,29 +291,67 @@ export default function Interview({
     )
       return;
     sessionStorage.setItem(endKey, withdraw ? "withdraw" : "end");
-    await finish();
+    finish();
   }
-  async function finish() {
-    guard.current = true;
-    devices.close();
-    setPhase("ending");
-    setError("");
+  // Reloads resume the same stop request or read its outcome. Never rejoin
+  // media while the worker is saving or the network is down.
+  const [checking, setChecking] = useState(true);
+  useEffect(() => {
+    if (!ending || !checking) return;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 22000);
+    let timer: number;
+    let disposed = false;
+    const check = async () => {
+      try {
+        const data = await request<Attempt>(
+          phase === "saving"
+            ? "public/attempts/current?statusOnly=true"
+            : "public/attempts/end",
+          phase === "saving"
+            ? undefined
+            : {
+                client,
+                withdraw: sessionStorage.getItem(endKey) === "withdraw",
+              },
+          undefined,
+          controller.signal,
+        );
+        if (disposed) return;
+        if (
+          data.id !== attempt?.id ||
+          !["finalizing", "finished"].includes(data.state)
+        )
+          throw Error("Interview status unavailable.");
+        if (data.state === "finalizing") {
+          if (phase === "saving") timer = window.setTimeout(check, 1000);
+          else setPhase("saving");
+          return;
+        }
+        sessionStorage.removeItem(endKey);
+        setAttempt(data);
+        setBusy(false);
+        setPhase("done");
+      } catch {
+        if (!disposed) {
+          setChecking(false);
+          setBusy(false);
+          setError(
+            "Could not confirm the final interview status. Please reconnect and retry.",
+          );
+        }
+      }
+    };
     setBusy(true);
-    try {
-      await action("end", {
-        client,
-        withdraw: sessionStorage.getItem(endKey) === "withdraw",
-      });
-      sessionStorage.removeItem(endKey);
-      if (document.fullscreenElement)
-        await document.exitFullscreen().catch(() => {});
-      setPhase("done");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
+    setError("");
+    void check();
+    return () => {
+      disposed = true;
+      clearTimeout(timeout);
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [ending, phase, client, endKey, checking, attempt?.id]);
   async function start() {
     if (!waivers || starting.current) return;
     if (mode === "screen" && !displayActive(devices.display)) {
@@ -414,7 +457,7 @@ export default function Interview({
         </span>
       </header>
       <section className={s.setup}>
-        {!done && phase !== "ending" && (
+        {!done && !ending && (
           <ol className={s.steps}>
             {steps.map((v, i) => (
               <li
@@ -432,24 +475,26 @@ export default function Interview({
             {error}
           </p>
         )}
-        {message && !done && phase !== "ending" && (
+        {message && !done && !ending && (
           <output className={s.notice}>{message}</output>
         )}
-        {phase === "ending" && (
+        {ending && (
           <>
             <h1>
-              {sessionStorage.getItem(endKey) === "withdraw"
-                ? "Withdrawing consent"
-                : "Ending interview"}
+              {phase === "saving"
+                ? "Saving your final answer…"
+                : sessionStorage.getItem(endKey) === "withdraw"
+                  ? "Withdrawing consent"
+                  : "Ending interview"}
             </h1>
-            <p>
+            <output>
               Your devices are off.{" "}
               {busy
                 ? "Waiting for confirmation…"
                 : "Reconnect and retry to confirm your request."}
-            </p>
+            </output>
             {!busy && (
-              <ShineButton onClick={() => void finish()}>
+              <ShineButton onClick={() => setChecking(true)}>
                 Retry request
               </ShineButton>
             )}
@@ -693,7 +738,7 @@ export default function Interview({
             </div>
           </>
         )}
-        {!done && phase !== "ending" && attempt && (
+        {!done && !ending && attempt && (
           <Button variant="ghost" disabled={busy} onClick={() => void end()}>
             End interview
           </Button>
@@ -708,7 +753,9 @@ export default function Interview({
             </h1>
             <p>
               {phase === "done"
-                ? "Your session is closed. You can close this tab."
+                ? attempt?.reason?.startsWith("persistence_")
+                  ? "Your interview has ended. We couldn’t confirm every answer was saved. Please contact your recruiter."
+                  : "Your session is closed. You can close this tab."
                 : "Your devices stayed off. You can contact the recruiter to discuss alternatives."}
             </p>
           </>

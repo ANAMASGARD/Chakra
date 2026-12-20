@@ -33,7 +33,8 @@ export type Attempt = Invite & {
   output: "pending" | "voice" | "avatar";
   id: string;
   waivers: Waivers;
-  state: "joining" | "running" | "paused" | "finished";
+  state: "joining" | "running" | "paused" | "finalizing" | "finished";
+  reason?: string;
   serverTime: string;
   deadline: string | null;
   recording: Mode;

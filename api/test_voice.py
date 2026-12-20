@@ -403,6 +403,8 @@ def test_verified_voice_to_decision(flow):
     )
     for _ in range(2):
         assert c.post(PUBLIC + "end", json={"client": p["client"]}).is_success
+    assert c.get(path + "report").json()["state"] == "finalizing"
+    c.post(worker + "ack", headers=headers, json={"count": 1}).raise_for_status()
     result = c.get(path + "report").json()
     assert (
         result["state"] == "ready"
@@ -766,7 +768,7 @@ def test_counter_events_not_in_latency(flow, monkeypatch):
 
 
 def test_failed_evaluation_emits_one_failure_without_transcript(flow, monkeypatch):
-    from unittest.mock import Mock
+    from unittest.mock import Mock, call
 
     import observability
 
@@ -777,8 +779,12 @@ def test_failed_evaluation_emits_one_failure_without_transcript(flow, monkeypatc
     monkeypatch.setattr(observability, "operations", counter)
     monkeypatch.setattr(reports, "assess", Mock(side_effect=ValueError("private")))
     client.post(PUBLIC + "end", json={"client": payload["client"]}).raise_for_status()
+    client.post(worker + "ack", headers=headers, json={"count": 0}).raise_for_status()
     reports.evaluate(sid)
-    counter.add.assert_called_once_with(1, {"outcome": "evaluation_failed"})
+    assert counter.add.call_args_list == [
+        call(1, {"outcome": "finalized"}),
+        call(1, {"outcome": "evaluation_failed"}),
+    ]
     with transaction() as db:
         assert (
             db.execute(

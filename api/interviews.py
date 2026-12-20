@@ -232,7 +232,7 @@ def save(owner: Owner, payload: Save, tasks: BackgroundTasks):
 
             for active in db.execute(
                 """SELECT a.id FROM attempts a JOIN candidates c
-                ON a.candidate_id=c.id WHERE c.interview_id=%s AND a.ended_at IS NULL FOR UPDATE OF a""",
+                ON a.candidate_id=c.id WHERE c.interview_id=%s AND (a.ended_at IS NULL OR a.lease_until IS NOT NULL) FOR UPDATE OF a""",
                 (i.id,),
             ).fetchall():
                 if finish(db, active["id"], "revoked"):
@@ -265,11 +265,13 @@ def workspace(owner: Owner):
             """SELECT c.id,c.name,c.email,c.linkedin,c.github,c.interview_id AS "interviewId",
             c.created_at AS "invitedAt", CASE WHEN i.mode='general' THEN 'Careers' ELSE 'Referral' END AS source,
             CASE WHEN i.mode='personalized' AND r.state='ready' AND i.status='Active' THEN c.token END AS token,
-            a.id AS "attemptId", a.ended_at AS "completedAt", j.state AS "reportState",
+            a.id AS "attemptId", a.ended_at AS "completedAt", CASE WHEN a.ended_at IS NOT NULL AND a.lease_until>now() THEN 'finalizing'
+                 ELSE j.state END AS "reportState",
             coalesce(w.camera,false) AS "waiveCamera",coalesce(w.fullscreen,false) AS "waiveFullscreen",
             ceil(extract(epoch FROM (a.ended_at-a.started_at))/60)::int AS minutes,
             CASE WHEN rep.score IS NOT NULL THEN jsonb_build_object('score',rep.score,'insight','Open the report to inspect the evidence.') END AS evaluation,
             CASE WHEN d.choice IS NOT NULL THEN d.choice
+            WHEN a.ended_at IS NOT NULL AND a.lease_until>now() THEN 'In progress'
             WHEN a.ended_at IS NOT NULL AND j.state IS NULL THEN 'Incomplete'
             WHEN a.ended_at IS NOT NULL THEN 'Review needed'
             WHEN a.id IS NOT NULL THEN 'In progress'

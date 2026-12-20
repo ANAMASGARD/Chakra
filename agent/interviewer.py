@@ -286,7 +286,7 @@ class Interview:
             + json.dumps(data, ensure_ascii=False)
         )
 
-    def saved_turn(self, item):
+    def saved_turn(self, item, *, speech_end=None):
         speaker = "candidate" if item.role == "user" else "interviewer"
         text = item.text_content
         if not text or not text.strip():
@@ -324,8 +324,13 @@ class Interview:
         def offset(t):
             return max(0, min(3600000, int((t - self.start) * 1000)))
 
-        start = offset(m.get("started_speaking_at") or item.created_at)
-        end = offset(m.get("stopped_speaking_at") or self.clock())
+        # A late message can be created after the observed speech boundary.
+        stopped = speech_end or m.get("stopped_speaking_at")
+        start = offset(
+            m.get("started_speaking_at")
+            or min(item.created_at, stopped or item.created_at)
+        )
+        end = max(start, offset(stopped or self.clock()))
         return {
             "id": item.id,
             "speaker": speaker,
@@ -337,6 +342,6 @@ class Interview:
             "topic": self.topic,
             "probes": self.probes,
             "start": start,
-            "end": max(start, end),
+            "end": end,
             "metrics": timings,
         }

@@ -105,7 +105,7 @@ export function Dashboard({
   }, [refresh]);
   const pending = candidates.some(
     (c) =>
-      ["pending", "running"].includes(c.reportState ?? "") ||
+      ["finalizing", "pending", "running"].includes(c.reportState ?? "") ||
       (c.materials?.some(
         (m) => m.state === "pending" || m.state === "running",
       ) &&

@@ -120,7 +120,7 @@ export function Report({
   useEffect(() => {
     if (!data) return;
     if (
-      ["pending", "running"].includes(data.state) ||
+      ["finalizing", "pending", "running"].includes(data.state) ||
       data.recording?.status === "deleting" ||
       data.segments.some((s) =>
         ["stopping", "starting", "active"].includes(s.state),
@@ -175,8 +175,15 @@ export function Report({
           {["pending", "running"].includes(data.state) && (
             <output>Checking evidence against the rubric…</output>
           )}
+          {data.state === "finalizing" && (
+            <output>Saving the final answers before evaluation…</output>
+          )}
           {data.state === "incomplete" && (
-            <p>Interview closed without a full assessment.</p>
+            <p>
+              {data.reason?.startsWith("persistence_")
+                ? "The transcript may be incomplete. No score was generated. Review the saved answers and contact the candidate before deciding."
+                : "Interview closed without a full assessment."}
+            </p>
           )}
           {data.state === "ready" && (
             <p className="text-muted-foreground">

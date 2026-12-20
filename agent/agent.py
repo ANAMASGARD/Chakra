@@ -7,6 +7,7 @@ import os
 import time
 from contextlib import aclosing
 from copy import copy
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -89,17 +90,14 @@ class Control:
             allow_redirects=False,
         ) as response:
             span.set_attribute("http.response.status_code", response.status)
-            if path == "turns" and response.status == 409:
-                # A pause may overtake a queued turn. Never replay it on resume.
-                return {"saved": False}
-            if response.status in (401, 403, 404, 409):
+            if response.status in (401, 403, 404, 409, 422):
                 raise PermissionError("Attempt is no longer active")
             response.raise_for_status()
             return await response.json()
 
 
 class Interviewer(Agent):
-    def __init__(self, interview, history):
+    def __init__(self, interview, history, stopped_turn=None):
         chat = llm.ChatContext.empty()
         for t in history:
             if t["complete"]:
@@ -109,6 +107,7 @@ class Interviewer(Agent):
                 )
         super().__init__(instructions=RULES, chat_ctx=chat)
         self.interview = interview
+        self.stopped_turn = stopped_turn
         self.confirmed = None
         self.parent = interview.setup.get("traceparent")
 
@@ -214,6 +213,9 @@ class Interviewer(Agent):
 
     async def on_user_turn_completed(self, turn_ctx, new_message):
         if not self.interview.running or not self.interview.remaining:
+            # StopResponse suppresses LiveKit's normal chat-history insertion.
+            if self.stopped_turn:
+                self.stopped_turn(new_message)
             raise StopResponse()
         hint = self.interview.guidance(
             new_message.text_content or "", speculative=PREEMPTIVE
@@ -229,6 +231,7 @@ def voice(vad, profile, avatar_allowed):
     no_retry = APIConnectOptions(max_retry=0, timeout=15)
     return AgentSession(
         vad=vad,
+        session_close_transcript_timeout=4,
         stt=gnani.STT(
             model="prisma-v3.0",
             language=["en-IN", "hi-IN"],
@@ -291,6 +294,9 @@ async def background(control, interview):
                     )
                     if topic == interview.topic:
                         interview.notes = result["background"]
+            except PermissionError:
+                # Context access ends at cutoff. The heartbeat still owns shutdown.
+                return
             except (TimeoutError, aiohttp.ClientError):
                 log.warning(
                     "Background unavailable. Continuing with the interview rubric."
@@ -298,20 +304,118 @@ async def background(control, interview):
         await asyncio.sleep(0.4)
 
 
-async def save(control, queue):
-    while True:
-        turn = await queue.get()
+async def deliver(control, path, body=None):
+    """Retry the identical operation, including an ambiguous commit response."""
+    for delay in (0, 0.3, 1):
+        if delay:
+            await asyncio.sleep(delay)
         try:
-            for delay in (0, 0.3, 1):
-                try:
-                    await asyncio.sleep(delay)
-                    await control.post("turns", turn)
-                    break
-                except (TimeoutError, aiohttp.ClientError):
-                    if delay == 1:
-                        raise
-        finally:
-            queue.task_done()
+            async with asyncio.timeout(3):
+                return await control.post(path, body)
+        except (TimeoutError, aiohttp.ClientError):
+            if delay == 1:
+                raise
+
+
+class Transcript:
+    """One producer on the room event loop, one ordered HTTP writer per lease."""
+
+    def __init__(self, interview, captions, count):
+        self.interview = interview
+        self.captions = captions
+        self.prior_count = count
+        self.turn_ids = set()
+        self.queue = asyncio.Queue(maxsize=32)
+        self.failed = False
+        self.sealed = False
+        self.pending = False
+        self.speech_end = None
+        self.cut_short = False
+        self.cutoff = None
+
+    def add(self, item):
+        if (
+            self.sealed
+            or not isinstance(item, llm.ChatMessage)
+            or item.role not in ("user", "assistant")
+        ):
+            return
+        interview = self.interview
+        if (
+            not interview.deadline
+            or not item.text_content
+            or not item.text_content.strip()
+        ):
+            return
+        stopped = (item.metrics or {}).get("stopped_speaking_at")
+        late = not interview.running or not interview.remaining
+        if late and item.role == "assistant" and item.interrupted:
+            # The stop itself interrupted playback. Its callback can arrive
+            # before the heartbeat supplies the server cutoff.
+            return
+        if item.role == "user":
+            stopped = stopped or self.speech_end
+            self.speech_end = None
+            if late and (self.cut_short or not stopped):
+                # Disabling audio while speaking creates a synthetic speech end.
+                # No verified boundary means no assessable answer.
+                self.pending = True
+                return
+        if (stopped or interview.clock()) > (self.cutoff or interview.deadline):
+            return
+        if item.role == "user":
+            self.pending = False
+        turn = interview.saved_turn(item, speech_end=stopped)
+        if not turn:
+            return
+        if self.queue.full():
+            self.failed = True
+            return
+        self.queue.put_nowait(turn)
+        # Send duplicate IDs for server-side conflict checking, count them once.
+        self.turn_ids.add(turn["id"])
+        self.captions.emit(
+            {
+                "turn": {
+                    k: turn[k]
+                    for k in ("id", "speaker", "content", "complete", "start", "end")
+                }
+            }
+        )
+
+    async def save(self, control):
+        while (turn := await self.queue.get()) is not None:
+            try:
+                result = await deliver(control, "turns", turn)
+                # Both an insert and a verified identical retry are committed.
+                if not isinstance(result.get("saved"), bool):
+                    self.failed = True
+            except (TimeoutError, aiohttp.ClientError, PermissionError):
+                self.failed = True
+                log.warning("Turn persistence could not be confirmed.")
+                return
+
+    async def drain(self, session, writer):
+        # LiveKit can commit a user message *inside* aclose. Seal only after
+        # it returns. A sentinel and the writer's result replace Queue.join().
+        try:
+            async with asyncio.timeout(6):
+                await session.aclose()
+        except (TimeoutError, RuntimeError):
+            self.failed = True
+            log.warning("Final speech could not be confirmed.")
+        self.sealed = True
+        try:
+            async with asyncio.timeout(5):
+                if not writer.done():
+                    await self.queue.put(None)
+                await writer
+        except TimeoutError:
+            self.failed = True
+            writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
+            log.warning("Turn persistence timed out.")
+        self.failed |= self.pending
 
 
 async def run(ctx, control):
@@ -330,9 +434,17 @@ async def run(ctx, control):
     ]
     session = voice(ctx.proc.userdata["vad"], profile, allowed)
     captions = Captions(room, claim["participant"])
-    queue = asyncio.Queue(maxsize=32)
+    transcript = Transcript(interview, captions, claim["turnCount"])
+    wake = asyncio.Event()
+    deadline_timer = None
     closed = asyncio.Event()
-    session.on("close", lambda _: closed.set())
+
+    @session.on("close")
+    def on_close(ev):
+        if ev.error:
+            transcript.failed = True
+        closed.set()
+        wake.set()
 
     @session.on("agent_false_interruption")
     def false_interruption(_ev):
@@ -347,12 +459,15 @@ async def run(ctx, control):
         if ev.new_state == "speaking":
             last_speech_end = None
         elif ev.old_state == "speaking" and interview.running:
+            transcript.pending = True
+            transcript.speech_end = ev.speech_timestamp or ev.created_at
             last_speech_end = int((ev.speech_timestamp or ev.created_at) * 1e9)
 
     @session.on("user_input_transcribed")
     def transcribed(ev):
         nonlocal last_speech_end
-        if interview.running and ev.is_final:
+        if ev.is_final and ev.transcript.strip() and not transcript.sealed:
+            transcript.pending = True
             if last_speech_end:
                 voice_trace.duration("voice.stt.final", control.parent, last_speech_end)
                 last_speech_end = None
@@ -360,38 +475,16 @@ async def run(ctx, control):
 
     @session.on("conversation_item_added")
     def committed(ev):
-        item = ev.item
-        if (
-            interview.running
-            and isinstance(item, llm.ChatMessage)
-            and item.role in ("user", "assistant")
-        ):
-            turn = interview.saved_turn(item)
-            if turn:
-                queue.put_nowait(turn)
-                captions.emit(
-                    {
-                        "turn": {
-                            k: turn[k]
-                            for k in (
-                                "id",
-                                "speaker",
-                                "content",
-                                "complete",
-                                "start",
-                                "end",
-                            )
-                        }
-                    }
-                )
+        transcript.add(ev.item)
 
     def silence():
         if interview.running:
+            transcript.cut_short = session.user_state == "speaking"
             interview.running = False
             session.input.set_audio_enabled(False)
             if not closed.is_set():
-                session.clear_user_turn()
                 session.interrupt(force=True)
+        wake.set()
 
     @room.on("participant_disconnected")
     def left(participant):
@@ -401,7 +494,7 @@ async def run(ctx, control):
     session.input.set_audio_enabled(False)
     await session.start(
         room=room,
-        agent=Interviewer(interview, claim["turns"]),
+        agent=Interviewer(interview, claim["turns"], transcript.add),
         room_options=room_io.RoomOptions(
             participant_identity=claim["participant"],
             text_input=False,
@@ -409,15 +502,22 @@ async def run(ctx, control):
             video_input=False,
             close_on_disconnect=False,
         ),
-        record=False,
+        record={
+            "audio": False,
+            "logs": False,
+            "traces": False,
+            "transcript": False,
+            "redaction": True,
+        },
     )
     session.input.set_audio_enabled(False)
     direct = session.output.audio
     avatar = InterviewAvatar(ctx, claim) if allowed else None
     sync = None
+    writer = asyncio.create_task(transcript.save(control))
+    writer.add_done_callback(lambda _: wake.set())
     tasks = [
         asyncio.create_task(captions.send()),
-        asyncio.create_task(save(control, queue)),
         asyncio.create_task(background(control, interview)),
     ]
     try:
@@ -427,8 +527,8 @@ async def run(ctx, control):
             connect = asyncio.create_task(start_avatar(avatar, session, control.http))
             tasks.append(connect)
             while not connect.done():
-                state = await control.post("heartbeat", {"output": "pending"})
-                if state["state"] == "finished" or closed.is_set():
+                state = await deliver(control, "heartbeat", {"output": "pending"})
+                if state["state"] in ("finished", "finalizing") or closed.is_set():
                     return
                 if not state["avatarAllowed"]:
                     break
@@ -464,23 +564,44 @@ async def run(ctx, control):
                 avatar = None
                 sync = route(direct)
                 log.info("Switched interviewer to voice.")
-            state = await control.post(
-                "heartbeat", {"output": "avatar" if avatar else "voice"}
+            state = await deliver(
+                control, "heartbeat", {"output": "avatar" if avatar else "voice"}
             )
-            if state["state"] == "finished":
+            if state["state"] in ("finished", "finalizing"):
+                break
+            if transcript.failed:
+                silence()
+                state = await deliver(control, "finish")
                 break
             if (
                 state["state"] != "running"
                 or claim["participant"] not in room.remote_participants
             ):
                 silence()
+                if (
+                    state["state"] == "paused"
+                    and transcript.cut_short
+                    and not transcript.speech_end
+                ):
+                    # Only a confirmed pause can discard an unfinished fragment.
+                    # A disconnect alone may mean the browser just clicked End.
+                    session.clear_user_turn()
+                    transcript.cut_short = False
+                    transcript.pending = False
                 await asyncio.sleep(0.45 if state.get("capture") == "starting" else 1)
                 continue
             first = not interview.running
             interview.sync(state)
             if interview.remaining <= 0:
+                silence()
+                state = await deliver(control, "finish")
                 break
             if first:
+                if not deadline_timer:
+                    deadline_timer = asyncio.get_running_loop().call_later(
+                        interview.remaining, silence
+                    )
+                transcript.cut_short = False
                 session.input.set_audio_enabled(True)
             if interview.remaining <= 15:
                 if (
@@ -510,27 +631,43 @@ async def run(ctx, control):
                     session.interrupt(force=True)
                     interview.pending = safe_question(interview.question, interview)
                     session.say(interview.pending)
-            await asyncio.sleep(
-                min(2.5 if interview.remaining > 18 else 0.75, interview.remaining)
-            )
+            try:
+                await asyncio.wait_for(
+                    wake.wait(),
+                    min(2.5 if interview.remaining > 18 else 0.75, interview.remaining),
+                )
+            except TimeoutError:
+                pass
+            wake.clear()
             if interview.remaining <= 0:
                 silence()
-                await control.post("finish")
+                state = await deliver(control, "finish")
                 break
     finally:
+        if deadline_timer:
+            deadline_timer.cancel()
+        if cutoff := state.get("cutoff"):
+            transcript.cutoff = datetime.fromisoformat(cutoff).timestamp()
         silence()
-        try:
-            await asyncio.wait_for(queue.join(), timeout=2)
-        except TimeoutError:
-            log.warning("Turn queue did not drain before shutdown.")
+        await transcript.drain(session, writer)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        if sync:
-            await sync.aclose()
-        if avatar:
-            await avatar.aclose()
-        await session.aclose()
+        try:
+            if state["state"] == "finalizing":
+                await deliver(
+                    control,
+                    "ack",
+                    {
+                        "count": transcript.prior_count + len(transcript.turn_ids),
+                        "failed": transcript.failed,
+                    },
+                )
+        finally:
+            if sync:
+                await sync.aclose()
+            if avatar:
+                await avatar.aclose()
 
 
 @server.rtc_session(agent_name=os.environ.get("CHAKRA_AGENT_NAME") or "chakra")

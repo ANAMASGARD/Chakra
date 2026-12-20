@@ -44,13 +44,9 @@ const flows = [
   {
     title: "Evidence and review",
     icon: FileCheck2,
-    steps: [
-      "Final candidate turns",
-      "Check exact quotes",
-      "Recruiter decision",
-    ],
+    steps: ["Confirm saved turns", "Check exact quotes", "Recruiter decision"],
     description:
-      "FastAPI matches candidate quotes to completed turns. A second model pass sees the excerpts and rubric without the proposed grade. Missing evidence or disagreement leaves the skill unscored. Reviewers can jump to the answer in the private recording, download it or delete it.",
+      "At cutoff, the browser releases its devices and FastAPI requests a recording stop. The worker has up to 15 seconds to confirm saved turns. An unconfirmed transcript goes to manual review without a score. FastAPI matches candidate quotes to completed turns. A second model pass sees the excerpts and rubric without the proposed grade. Missing evidence or disagreement leaves the skill unscored. Reviewers can jump to the answer in the private recording, download it or delete it.",
   },
   {
     title: "Responsiveness",

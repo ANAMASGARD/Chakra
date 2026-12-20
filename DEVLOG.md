@@ -10,6 +10,8 @@ Chakra is an **AI voice interviewer** for structured first-round technical scree
 
 **Production monitoring.** FastAPI and the LiveKit worker export OpenTelemetry signals to Grafana Cloud. The latest release passed 102 offline tests. Both services reported successful export of the same registration trace. Independent readback from Grafana and a hosted interview with the new follow-up logic remain open.
 
+**Local reliability update.** Section 15 covers the final-answer race, 143 passing offline tests and a local LiveKit rehearsal. The production deployment still uses the earlier completion protocol.
+
 ---
 
 ## Decisions and rationale
@@ -304,6 +306,27 @@ The local rehearsal used a separate database on the app served at port 3100. Its
 
 ---
 
+### 15. Preserve the final answer before scoring (2026-12-20, local only)
+
+**Reproduction at `696c664`.** A barrier held the last FastAPI turn request before the attempt lock. End let the evaluator read four turns and created one job. The fifth turn received HTTP 403. In a separate worker test, two queued turns survived but the third message emitted during close disappeared. The worker stopped listening before shutdown and marked failed HTTP saves as done.
+
+**Change.** All normal end paths now fix the cutoff and stop capture before waiting for persistence. The same worker gets a non-renewable window ending 15 seconds after cutoff. It stops new input and questions, processes eligible late LiveKit events, seals the queue and verifies the ordered HTTP writes. FastAPI checks the authenticated acknowledgement against the committed turn count under the attempt lock. It clears the lease and creates the evaluation job atomically. A timeout or failed save preserves durable history for manual review without a score. Withdrawal and archive cancel the window. Candidate refresh resumes status checks, and recruiter reports refresh through finalization.
+
+**Regression evidence.** The same barrier left four committed turns, zero jobs and zero evaluator calls while the fifth write was blocked. Releasing it yielded HTTP 200, five ordered turns, one evaluation and one report with the final quote at 17,300 ms. The worker test saved all three turns before acknowledging. Ten repetitions each of the blocked save, concurrent finish/acknowledgement and concurrent withdrawal passed. The suites also cover the original deadline, pauses, recording failure, duplicate and conflicting requests, rollback, lost responses, stale leases, interrupted speech, serverless recovery and private telemetry.
+
+| Local check | Result |
+| --- | --- |
+| Baseline | 65 FastAPI, 25 worker and 12 web tests passed. One paid embedding test skipped. |
+| Final | 93 FastAPI, 38 worker and 12 web tests passed. **143 passed, 0 failed, 1 paid test skipped.** Both Python lock checks, Ruff lint and formatting, agent CLI imports and local FastAPI health passed. |
+| Frontend | Clean install, Biome, Next.js route type generation, TypeScript and production build passed. At 390 px a failed status poll offered retry, the incomplete result withheld score and decision actions, and the architecture page fit. |
+| Browser and LiveKit | Chrome, local LiveKit, FastAPI and disposable pgvector ran a three-minute configuration ended early. The microphone was synthetic. A simulated worker supplied six conversation items. The browser ended while the last write was blocked and refreshed during the drain. One join, one worker claim, six unique turns, one evaluation and one report. The reviewer followed the exact citation and advanced the candidate. Transcript-only mode created zero recording segments. Separate audio and screen tests used simulated Egress. |
+| Recovery and tracing | Killed a local worker after a saved turn. Its replacement restored history, unique IDs and the unchanged deadline. The local OTLP collector linked `control.ack`, `voice.finalize` and `evaluation.assess` on the same trace. One finalization span measured 884 ms in the blocked-write rehearsal. The exported data contained none of the synthetic answer or credential strings checked. |
+| API simulation | 1,000 sessions with 12 seeded turns and 24 clients. All 2,000 requests passed at 283 requests/s. Pulse p50/p95 was 79.0/106.3 ms and heartbeat p50/p95 was 79.7/157.3 ms. This measures the control API only. |
+
+**Rollout and limits.** [Protocol and deployment order](api/README.md#ending-an-interview-safely) · [LiveKit and Gnani findings](docs/research/final-turn.md). No migration, hosted change or paid call. Drain active interviews before updating the API and processor, worker, then web. No database protocol can reconstruct audio or events lost solely in a crashed process. Real STT timing, cloud Egress and production behavior still require an authorized live rehearsal.
+
+---
+
 ## Repository map (agent quick reference)
 
 | Path | Role |
@@ -371,6 +394,7 @@ The local rehearsal used a separate database on the app served at port 3100. Its
 | `8c7325a` | Deployment records and hosted interview verification |
 | `70ed602` | Evidence verification, custom durations, private downloads, voice timing, recovery and telemetry |
 | `28cbf8a` | Interview release notes, verification results and deployment records |
+| `696c664` | Grafana export and more specific follow-up questions |
 
 Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
@@ -378,6 +402,7 @@ Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
 ## Not done yet (intentional gaps)
 
+- The final-answer protocol is local. Verify the deployed versions together and run an authorized immediate-End rehearsal with real speech before recording the hosted demonstration.
 - The deployed app uses Clerk development credentials. Real inbox delivery and code entry together still need a hosted check.
 - The hosted API and daily maintenance job are deployed. A continuously running hosted processing worker and delivery-event tracking remain open.
 - GitHub runs anonymously until a dedicated public-read token is configured. Monitor quota delays and processing latency before increasing import volume.

@@ -133,14 +133,14 @@ def start(session, segment):
         req = capture(a, segment)
         result = asyncio.run(rooms.call(lambda lk: lk.egress.start_egress(req)))
     except rooms.PROVIDER_ERRORS:
+        from attempts import pause
+
         with transaction() as db:
+            # Lock the attempt before its segment, just as End does.
+            pause(db, session)
             db.execute(
                 "UPDATE recording_segments SET state='failed' WHERE id=%s AND egress_id IS NULL",
                 (segment,),
-            )
-            db.execute(
-                "UPDATE attempts SET ready=false,state='paused' WHERE id=%s AND ended_at IS NULL",
-                (session,),
             )
         return
     with transaction() as db:
@@ -194,10 +194,9 @@ def update(info):
             and not row["finished"]
             and row["state"] != "stopping"
         ):
-            db.execute(
-                "UPDATE attempts SET ready=false,state='paused' WHERE id=%s",
-                (row["session_id"],),
-            )
+            from attempts import pause
+
+            pause(db, row["session_id"])
         if target in ("complete", "failed"):
             db.execute(
                 "UPDATE recordings SET removed_at=NULL WHERE session_id=%s AND delete_requested IS NOT NULL",

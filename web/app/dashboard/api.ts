@@ -6,6 +6,7 @@ export async function request<T>(
   path: string,
   body?: unknown,
   token?: string | null,
+  signal?: AbortSignal,
 ): Promise<T> {
   const headers = new Headers();
   if (token) headers.set("Authorization", `Bearer ${token}`);
@@ -14,6 +15,7 @@ export async function request<T>(
   const response = await fetch(`/api/v1/${path}`, {
     method: body ? "POST" : "GET",
     cache: "no-store",
+    signal,
     headers,
     body: body instanceof FormData ? body : JSON.stringify(body),
   });
