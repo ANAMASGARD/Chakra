@@ -40,11 +40,13 @@ const stages: Candidate["status"][] = [
   "Review needed",
   "Reviewed",
   "Advanced",
+  "Rejected",
+  "Incomplete",
 ];
 
 function exportList(rows: Candidate[], roles: Map<string, Interview>) {
   const csv = [
-    ["Name", "Role", "Stage", "Source", "Rubric score"],
+    ["Name", "Role", "Stage", "Source", "Rubric score (1–5)"],
     ...rows.map((person) => [
       person.name,
       roles.get(person.interviewId)?.role ?? "",

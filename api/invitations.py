@@ -103,8 +103,8 @@ def send(payload: Send, owner: Owner):
             recipient,
             "Your Chakra interview invitation",
             f"You’re invited to a {role['duration']}-minute AI interview for {role['role']}.\n\n"
-            f"Verify your email to register with Chakra:\n{link}\n\n"
-            "This invitation is for registration only. No audio will be recorded.",
+            f"Verify your email to begin your interview:\n{link}\n\n"
+            "Review consent and test your devices before starting. You can choose transcription without recording.",
             payload.requestId,
             os.getenv("RESEND_INVITE_TEMPLATE"),
             {

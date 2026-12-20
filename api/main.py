@@ -5,14 +5,29 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+import attempts
 import interviews
 import invitations
 import materials
 import processing
+import recordings
+import reports
 
 app = FastAPI(title="Chakra API")
-for router in (interviews.router, invitations.router, materials.router):
+for router in (
+    interviews.router,
+    invitations.router,
+    materials.router,
+    attempts.router,
+    attempts.public,
+    reports.router,
+    recordings.router,
+):
     app.include_router(router, prefix="/api/v1")
+
+
+app.include_router(attempts.internal)
+app.include_router(recordings.hooks)
 
 
 @app.exception_handler(RequestValidationError)
@@ -53,6 +68,7 @@ def maintenance(request: Request):
         request.headers.get("authorization", ""), "Bearer " + secret
     ):
         raise HTTPException(403)
+    attempts.maintain()
     processing.cleanup()
     processing.drain()
     return {"status": "ok"}

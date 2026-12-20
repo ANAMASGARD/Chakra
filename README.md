@@ -29,6 +29,12 @@ An AI-powered voice interviewer platform for conducting structured technical int
 
 The projects use `web/` and `api/` as their respective root directories. Run manual Vercel deployments from the repository root, selecting the project with `--project chakra-web` or `--project chakra-api`. Run `vercel deploy --dry --project <project>` to review files before uploading.
 
+## Voice interviews
+
+The [architecture page](https://chakra.superacharya.com/architecture) shows the live path, recovery and a capacity projection. After invitation verification, the candidate chooses transcript only, audio or screen with a webcam inset and both voices. The recruiter can open the resulting evidence in [Reviews](https://chakra.superacharya.com/dashboard/reviews).
+
+FastAPI owns the interview clock, consent, dispatch, turn history and reports. The named `chakra` worker runs separately on LiveKit Cloud. Private recordings go to Cloudflare R2. See the [voice setup and verification guide](api/README.md#voice-worker-and-recording) before starting a room.
+
 ## Neon (database)
 
 - **Project:** Chakra (`lingering-recipe-13505170`), branch `production` (see git-ignored `.neon`).

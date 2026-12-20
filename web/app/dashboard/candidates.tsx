@@ -1,10 +1,4 @@
-import {
-  Building2,
-  Check,
-  Clock3,
-  UserRoundPlus,
-  WandSparkles,
-} from "lucide-react";
+import { Building2, UserRoundPlus, WandSparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -26,6 +20,7 @@ import { cn } from "@/lib/utils";
 import { CandidateAvatar } from "./candidate-avatar";
 import s from "./candidates/candidates.module.css";
 import styles from "./dashboard.module.css";
+import { Access, Report } from "./report";
 import { type Candidate, formatDay, type Interview } from "./workspace";
 
 function Source({ source }: { source: Candidate["source"] }) {
@@ -58,7 +53,7 @@ function Source({ source }: { source: Candidate["source"] }) {
 
 function note(person: Candidate) {
   if (person.status === "Registered")
-    return "Email verified. Registration is complete.";
+    return "Email verified. Ready for consent and device checks.";
   if (person.status === "Ready")
     return "Ready to share a private interview link.";
   if (person.status === "Processing")
@@ -66,6 +61,11 @@ function note(person: Candidate) {
   if (person.status === "Needs attention")
     return "Open Invite candidates to retry or replace the résumé.";
   if (person.status === "Expired") return "The retention period has ended.";
+  if (person.reportState === "failed") return "Evaluation needs a retry.";
+  if (person.reportState === "ready" && !person.evaluation)
+    return "Open the report for per-skill evidence.";
+  if (person.reportState && person.reportState !== "ready")
+    return "Preparing the interview report…";
   if (person.evaluation) return person.evaluation.insight;
   if (person.status === "Invited")
     return person.scheduledAt
@@ -112,7 +112,7 @@ export function CandidateCard({
         <dl className={s.metadata}>
           <div>
             <dt>Rubric score</dt>
-            <dd>{evaluation ? `${evaluation.score}%` : "—"}</dd>
+            <dd>{evaluation ? `${evaluation.score}/5` : "—"}</dd>
           </div>
           <div>
             <dt>Stage</dt>
@@ -142,16 +142,19 @@ export function CandidateCard({
 export function CandidateDetails({
   person,
   role,
-  onReview,
+  refresh,
 }: {
   person: Candidate;
   role?: Interview;
-  onReview: () => void;
+  refresh: () => Promise<void>;
 }) {
-  const evidence = person.evaluation;
   return (
     <DialogContent
-      className={cn(styles.panel, "max-h-[90dvh] overflow-y-auto sm:max-w-md")}
+      className={cn(
+        styles.panel,
+        "max-h-[90dvh] overflow-y-auto",
+        person.completedAt ? "sm:max-w-3xl" : "sm:max-w-md",
+      )}
     >
       <DialogHeader>
         <CandidateAvatar person={person} />
@@ -177,31 +180,16 @@ export function CandidateDetails({
           )}
         </div>
       )}
-      {evidence ? (
-        <figure className="grid gap-3">
-          <figcaption className="flex items-center justify-between gap-2 font-semibold">
-            {evidence.skill} <span>{evidence.score}%</span>
-          </figcaption>
-          <p>{evidence.insight}</p>
-          <blockquote className="grid gap-2 rounded-xl bg-muted p-4 leading-relaxed">
-            <span className="flex items-center gap-1.5 text-xs font-medium text-primary">
-              <Clock3 size={14} />
-              Candidate at {evidence.time}
-            </span>
-            “{evidence.quote}”
-          </blockquote>
-        </figure>
+      {person.attemptId && person.completedAt ? (
+        <Report id={person.attemptId} refresh={refresh} />
       ) : (
-        <p>{note(person)}</p>
+        <>
+          <p>{note(person)}</p>
+          <Access person={person} refresh={refresh} />
+        </>
       )}
       <DialogFooter>
         <DialogClose render={<Button variant="outline" />}>Close</DialogClose>
-        {person.status === "Review needed" && (
-          <Button onClick={onReview}>
-            <Check data-icon="inline-start" />
-            Mark reviewed
-          </Button>
-        )}
       </DialogFooter>
     </DialogContent>
   );

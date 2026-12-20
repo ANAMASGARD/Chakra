@@ -11,7 +11,10 @@
     "db:push": "drizzle-kit push",
     "db:generate": "drizzle-kit generate",
     "db:studio": "drizzle-kit studio",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "predev": "npm run devices",
+    "prebuild": "npm run devices",
+    "devices": "node -e \"require('node:fs').cpSync('node_modules/@mediapipe/tasks-vision/wasm','public/vision',{recursive:true})\""
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1193.0",
@@ -20,6 +23,7 @@
     "@clerk/ui": "^1.48.0",
     "@livekit/components-react": "^2.9.26",
     "@livekit/components-styles": "^1.2.0",
+    "@mediapipe/tasks-vision": "0.10.32",
     "@neondatabase/serverless": "^1.2.2",
     "@number-flow/react": "^0.6.2",
     "class-variance-authority": "^0.7.1",

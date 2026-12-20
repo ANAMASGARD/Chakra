@@ -176,9 +176,28 @@ def session_context(session: str, question: str):
             OR (i.mode='personalized' AND reg.token=c.token AND c.authorized_at IS NOT NULL
               AND EXISTS(SELECT 1 FROM sources WHERE candidate_id=c.id AND kind='resume' AND state='ready')))
     """
-    key = digest(session)
+    return _retrieve(lookup, digest(session), question)
+
+
+def attempt_context(session, lease, question):
+    # Live attempts remain valid through recruiter Pause but never through archive.
+    lookup = """
+        SELECT a.candidate_id, a.snapshot->>'mode' AS mode,a.snapshot->>'role' AS role
+        FROM attempts a JOIN candidates c ON c.id=a.candidate_id
+        JOIN interviews i ON i.id=c.interview_id WHERE a.id=%s AND a.lease=%s
+          AND a.lease_until>now() AND a.ended_at IS NULL AND (a.deadline IS NULL OR a.deadline>now())
+          AND i.status IN ('Active','Paused') AND c.verified_at IS NOT NULL
+          AND ((a.snapshot->>'mode'='general' AND a.invitation=i.token) OR
+            (a.snapshot->>'mode'='personalized' AND a.invitation=c.token AND c.authorized_at IS NOT NULL
+              AND EXISTS(SELECT 1 FROM sources WHERE candidate_id=c.id AND kind='resume' AND state='ready')))
+    """
+    return _retrieve(lookup, (session, lease), question)
+
+
+def _retrieve(lookup, key, question):
+    params = key if isinstance(key, tuple) else (key,)
     with transaction() as db:
-        setup = db.execute(lookup, (key,)).fetchone()
+        setup = db.execute(lookup, params).fetchone()
     if not setup:
         return None
     if setup["mode"] == "general":
@@ -217,7 +236,7 @@ def session_context(session: str, question: str):
                 ORDER BY p.content, s.kind, p.position
               ) unique_text ORDER BY similarity DESC, kind, provenance LIMIT 5) ranked
             ),'[]') AS background FROM participant""",
-            (key, vector, MODEL, vector is not None),
+            (*params, vector, MODEL, vector is not None),
         ).fetchone()
     query_time.record(time.monotonic() - start)
     if not current:
@@ -235,6 +254,13 @@ def cleanup():
         expired = db.execute("""UPDATE interviews SET purged_at=now(),purge_at=NULL
             WHERE status='Archived' AND purge_at<=now() RETURNING id""").fetchall()
         for interview in expired:
+            # Preserve the object deletion queue until R2 confirms removal.
+            db.execute(
+                """UPDATE recordings SET delete_requested=coalesce(delete_requested,now())
+                FROM attempts a JOIN candidates c ON c.id=a.candidate_id
+                WHERE session_id=a.id AND c.interview_id=%s""",
+                (interview["id"],),
+            )
             db.execute(
                 """UPDATE candidates SET linkedin=NULL,github=NULL,authorized_at=NULL,
                 token=gen_random_uuid(),verified_at=NULL WHERE interview_id=%s""",
@@ -245,6 +271,10 @@ def cleanup():
                 AND c.interview_id=%s""",
                 (interview["id"],),
             )
+        db.execute("""DELETE FROM attempts a USING candidates c, interviews i WHERE
+            a.candidate_id=c.id AND c.interview_id=i.id AND i.purged_at IS NOT NULL
+            AND a.created_at<i.purged_at AND NOT EXISTS(SELECT 1 FROM recordings r
+              WHERE r.session_id=a.id AND r.removed_at IS NULL)""")
         files = db.execute("""SELECT id FROM uploads WHERE (claimed OR created_at<now()-interval '1 day')
           AND NOT EXISTS(SELECT 1 FROM sources WHERE upload_id=uploads.id) LIMIT 100""").fetchall()
     for file in files:
@@ -268,6 +298,8 @@ def worker(stop: Event):
 
 
 def run_worker():
+    import attempts
+
     stop = Event()
     with ThreadPoolExecutor(max_workers=3) as executor:
         tasks = [executor.submit(worker, stop) for _ in range(3)]
@@ -277,10 +309,11 @@ def run_worker():
                     if task.done():
                         task.result()
                 try:
+                    attempts.maintain()
                     cleanup()
                 except (OSError, psycopg.Error, PoolTimeout):
                     logger.warning("Cleanup unavailable. Retrying on the next sweep.")
-                stop.wait(300)
+                stop.wait(10)
         finally:
             stop.set()
 

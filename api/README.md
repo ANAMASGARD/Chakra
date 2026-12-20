@@ -1,6 +1,6 @@
 # Chakra interviews
 
-The recruiter signs in with Clerk. Candidates use Resend email codes and never need a Clerk account. Voice, scoring and recording are outside this service.
+The recruiter signs in with Clerk. Candidates use Resend email codes and never need a Clerk account. FastAPI authorizes live sessions, checks transcript evidence and controls private replay. The browser streams media to LiveKit.
 
 ## Run locally
 
@@ -37,15 +37,34 @@ The LinkedIn URL is a reference only. Upload a text-based LinkedIn PDF in the fo
 
 ## Data and recovery
 
-The role, test and rubric belong to the interview. Each candidate owns separate source revisions and 1,536-dimensional OpenAI text-embedding-3-small passages. For future agent work, call `processing.session_context(session, question)` privately using the verified candidate session. It returns the shared setup and candidate-scoped background. Do not expose the result via a public endpoint. Background passages are untrusted context and cannot support scores.
+The role, test and rubric belong to the interview. Each candidate owns separate source revisions and 1,536-dimensional OpenAI text-embedding-3-small passages. Before handoff, `processing.session_context(session, question)` scopes retrieval to the registration. During an interview, the worker calls the internal context endpoint. It uses `processing.attempt_context` to verify both the worker lease and the candidate before and after query embedding. Do not expose the result via a public endpoint. Background passages are untrusted context and cannot support scores.
 
-The function returns `None` for an invalid or revoked session. General sessions have empty background and skip embedding. Personalized sessions return `retrieval` set to `ready` with up to five distinct passages ordered by cosine similarity, or `unavailable` with empty background during an embedding outage. Each result includes `kind`, `content`, `provenance` and `similarity`. Similarity is relative to the query. It does not establish truth or relevance. Treat missing context as unknown. The registration cookie expires after an hour, so a future room handoff must account for session expiry.
+The function returns `None` for an invalid or revoked session. General sessions have empty background and skip embedding. Personalized sessions return `retrieval` set to `ready` with up to five distinct passages ordered by cosine similarity, or `unavailable` with empty background during an embedding outage. Each result includes `kind`, `content`, `provenance` and `similarity`. Similarity is relative to the query. It does not establish truth or relevance. Treat missing context as unknown. The one-hour registration cookie authorizes handoff. A separate 90-minute HTTP-only cookie authorizes the attempt.
 
 With an OpenTelemetry metrics provider configured, the `chakra.memory` meter emits `source.duration`, `embedding.duration` and `retrieval.duration` under the `chakra.memory.` prefix in seconds. Retrieval includes query embedding. Source duration covers a single attempt after claiming the job. These instruments do not configure an exporter.
 
 Archive invalidates links immediately. The worker purges personalization data 30 days after archive. A restore before expiry cancels the deadline. Original contact records remain. Deleting files in the app does not alter old backups, provider retention or separate database branches.
 
+## Voice worker and recording
+
+1. Configure LiveKit URL, API key and secret in `api/.env.local`. Give the API a separate, random `CHAKRA_WORKER_SECRET` and the four `R2_*` variables in [.env.example](.env.example). Use a dedicated private bucket with bucket-scoped object access. The Neon uploads credentials have a separate purpose.
+2. Configure [agent/.env.local](../agent/.env.example) with the same worker secret, the API origin, a Gnani key and an OpenAI key. For local development supply the same LiveKit project credentials. In `agent/` run `uv sync --locked`, `uv run --locked python -m livekit.agents download-files` and `uv run --locked python agent.py dev`. Use a separate development project to avoid competing with the production dispatcher.
+3. For a hosted agent, use the API's public HTTPS origin as `CHAKRA_INTERNAL_API_URL`. The worker receives only this URL, the worker secret and the two provider keys in addition to LiveKit-managed credentials. Deploy updates from `agent/` with `lk agent deploy --project p_efwdzb0wghv` after testing. Check `lk agent status --project p_efwdzb0wghv`. The worker registers under the explicit dispatch name `chakra`.
+4. Configure signed `egress_started`, `egress_updated` and `egress_ended` events to `/internal/livekit/webhook` on FastAPI using the API's LiveKit key. Local development can reconcile the final segment by polling LiveKit through maintenance when callbacks are unavailable.
+
+### Consent and recovery
+
+Camera and fullscreen checks can be waived by the recruiter before the attempt. Face detection runs locally. The browser loads the [MediaPipe short-range face detector, float16 v1](https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite) from `web/public/`. Its SHA-256 is `b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f`. Web builds copy the matching runtime from the locked npm package.
+
+The server starts the original timer only when the client and worker are ready and any requested recorder is active. Losing a required device, screen or tab pauses the conversation. The clock continues. Once the candidate rejoins, a new media segment can start. Each worker holds a renewable 15-second lease. Recruiter pause blocks new starts. Archive revokes existing attempts.
+
+Only completed candidate turns may support a score. The API matches every quote against a turn and supplies its timestamp. Review the audio when available, especially for technical vocabulary. The recruiter owns the final decision. Session flags and background material never enter the evaluator. A failed paid assessment needs a manual retry.
+
+Replay uses an owner-authorized short-lived cookie and ranged reads. Playback access ends immediately on deletion or 30 days after completion. Maintenance retries R2 deletion and checks for remaining objects. Transcripts and reports are purged 30 days after archive, after any pending recording deletion. The daily cron is a safety net. Use the continuous processing worker for prompt reconciliation. The `chakra.voice` meter needs an exporter for external telemetry. Recruiter analytics use persisted events and estimate speech-end to playback from browser audio levels.
+
 ## Verify
+
+In `agent/`, run `uv run --locked python -m unittest -q`. For a live rehearsal, use a synthetic candidate, isolated devices and a disposable database. Check an interruption and reload, compare the deadline, then verify both voices, the linked quotes, unauthorized replay denial and deletion. Live rooms, recording and model calls can incur charges.
 
 Run `uv run --locked ruff check` and `TEST_DATABASE_URL=... uv run --locked python -m pytest -q` with a dedicated disposable PostgreSQL database with pgvector. Tests replace email, storage and model calls. Never point tests at real data. Check `GET /api/health` and run `npm run lint && npm test && npm run build` in `web/`.
 

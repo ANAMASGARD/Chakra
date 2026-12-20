@@ -71,3 +71,73 @@ CREATE TABLE IF NOT EXISTS requests (
 );
 CREATE TABLE IF NOT EXISTS mail_events (bucket text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS mail_window ON mail_events(bucket,created_at);
+
+-- Live interviews. Candidate IDs already belong to exactly one interview.
+CREATE TABLE IF NOT EXISTS accommodations (
+  candidate_id uuid PRIMARY KEY REFERENCES candidates ON DELETE CASCADE,
+  camera boolean NOT NULL, fullscreen boolean NOT NULL,
+  granted_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS attempts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  candidate_id uuid NOT NULL REFERENCES candidates ON DELETE CASCADE,
+  invitation uuid NOT NULL, snapshot jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(), started_at timestamptz,
+  deadline timestamptz, ended_at timestamptz, reason text,
+  state text NOT NULL DEFAULT 'joining' CHECK(state IN ('joining','running','paused','finished')),
+  recording text NOT NULL CHECK(recording IN ('none','audio','screen')),
+  client_id uuid NOT NULL, seen_at timestamptz NOT NULL DEFAULT now(),
+  ready boolean NOT NULL DEFAULT false, dispatch_until timestamptz,
+  lease uuid, lease_until timestamptz, worker_identity text,
+  checkpoint jsonb NOT NULL DEFAULT '{}', closed boolean NOT NULL DEFAULT false,
+  UNIQUE(candidate_id, invitation)
+);
+CREATE INDEX IF NOT EXISTS live_deadlines ON attempts(deadline) WHERE ended_at IS NULL;
+CREATE TABLE IF NOT EXISTS attempt_sessions (
+  digest text PRIMARY KEY, session_id uuid NOT NULL REFERENCES attempts ON DELETE CASCADE,
+  expires_at timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS consent_events (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id uuid NOT NULL REFERENCES attempts ON DELETE CASCADE,
+  policy text NOT NULL, scopes jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS turns (
+  session_id uuid NOT NULL REFERENCES attempts ON DELETE CASCADE,
+  turn_id text NOT NULL, seq bigint GENERATED ALWAYS AS IDENTITY,
+  speaker text NOT NULL CHECK(speaker IN ('candidate','interviewer')),
+  content text NOT NULL, start_ms integer NOT NULL, end_ms integer NOT NULL,
+  complete boolean NOT NULL, PRIMARY KEY(session_id,turn_id)
+);
+CREATE TABLE IF NOT EXISTS attempt_events (
+  session_id uuid NOT NULL REFERENCES attempts ON DELETE CASCADE,
+  event_id text NOT NULL, kind text NOT NULL, value integer,
+  created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(session_id,event_id)
+);
+CREATE TABLE IF NOT EXISTS recordings (
+  session_id uuid PRIMARY KEY REFERENCES attempts ON DELETE CASCADE,
+  expires_at timestamptz, delete_requested timestamptz, removed_at timestamptz
+);
+CREATE TABLE IF NOT EXISTS recording_segments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id uuid NOT NULL REFERENCES recordings ON DELETE CASCADE,
+  egress_id text UNIQUE, state text NOT NULL DEFAULT 'starting',
+  created_at timestamptz NOT NULL DEFAULT now(), started_at timestamptz, ended_at timestamptz
+);
+CREATE UNIQUE INDEX IF NOT EXISTS current_segment ON recording_segments(session_id)
+  WHERE state IN ('starting','active','stopping');
+CREATE TABLE IF NOT EXISTS evaluation_jobs (
+  session_id uuid PRIMARY KEY REFERENCES attempts ON DELETE CASCADE,
+  state text NOT NULL DEFAULT 'pending', lease uuid, available_at timestamptz NOT NULL DEFAULT now(),
+  attempts integer NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS reports (
+  session_id uuid PRIMARY KEY REFERENCES attempts ON DELETE CASCADE,
+  skills jsonb NOT NULL, score numeric, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS decisions (
+  session_id uuid PRIMARY KEY REFERENCES reports ON DELETE CASCADE,
+  choice text NOT NULL CHECK(choice IN ('Reviewed','Advanced','Rejected')),
+  revision integer NOT NULL DEFAULT 1, request_id uuid NOT NULL,
+  decided_at timestamptz NOT NULL DEFAULT now()
+);

@@ -60,7 +60,8 @@ export function CandidatePreview({
       </p>
       <p className={styles.consent}>
         <ShieldCheck size={16} className="shrink-0" />
-        Audio recording and transcription start only with your consent.
+        Choose transcription alone or add audio and screen recording with
+        consent.
       </p>
     </aside>
   );

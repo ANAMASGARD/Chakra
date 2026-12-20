@@ -62,7 +62,7 @@ function ReviewPicks() {
                 {roles.get(person.interviewId)?.role}
               </span>
             </span>
-            <strong>{person.evaluation?.score}%</strong>
+            <strong>{person.evaluation?.score}/5</strong>
             <span className={s.rank}>{index + 1}</span>
           </Button>
         ))}

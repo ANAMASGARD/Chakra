@@ -1,24 +1,42 @@
 "use client";
-import { ArrowRight, CheckCircle2, Clock3, ShieldCheck } from "lucide-react";
+import { ArrowRight, Clock3, ShieldCheck } from "lucide-react";
+import dynamic from "next/dynamic";
 import { useEffect, useState } from "react";
 import { ShineButton } from "@/components/shine";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { request } from "../dashboard/api";
+import type { Attempt } from "./session";
 
-type Invite = {
+const Interview = dynamic(() => import("./interview"), {
+  ssr: false,
+  loading: () => <output>Preparing interview…</output>,
+});
+export type Invite = {
   role: string;
   mode: "personalized" | "general";
   duration: number;
 };
 export default function InvitePage() {
+  const [resume, setResume] = useState<Attempt>();
+  const [verified, setVerified] = useState<Invite>();
   const [token, setToken] = useState("");
   useEffect(() => {
-    const read = () => setToken(window.location.hash.slice(1) || "missing");
+    const read = () => {
+      if (window.location.hash) {
+        setToken(window.location.hash.slice(1));
+        return;
+      }
+      request<Attempt>("public/attempts/current")
+        .then(setResume)
+        .catch(() => setToken("missing"));
+    };
     read();
     window.addEventListener("hashchange", read);
     return () => window.removeEventListener("hashchange", read);
   }, []);
+  const details = verified ?? resume;
+  if (details) return <Interview invite={details} resume={resume} />;
   return (
     <main
       className="min-h-dvh grid place-content-center p-4 bg-gradient-to-b from-[#ffbf8e] via-[#c9d7ff] to-white"
@@ -26,19 +44,27 @@ export default function InvitePage() {
     >
       <section className="rounded-[2rem] bg-card border p-6 sm:p-10 shadow-lg max-w-md w-[calc(100vw-2rem)] grid gap-6">
         <span className="font-semibold text-3xl tracking-[-.07em]">chakra</span>
-        {token && <Registration key={token} token={token} />}
+        {token && (
+          <Registration key={token} token={token} onVerified={setVerified} />
+        )}
       </section>
     </main>
   );
 }
 
-function Registration({ token }: { token: string }) {
+function Registration({
+  token,
+  onVerified,
+}: {
+  token: string;
+  onVerified: (value: Invite) => void;
+}) {
   const [invite, setInvite] = useState<Invite>();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [challenge, setChallenge] = useState("");
   const [code, setCode] = useState("");
-  const [done, setDone] = useState(false);
+
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [timer, setTimer] = useState(0);
@@ -59,7 +85,7 @@ function Registration({ token }: { token: string }) {
     ])
       .then(([details, state]) => {
         setInvite(details);
-        setDone(state.registered);
+        if (state.registered) onVerified(details);
       })
       .catch(() =>
         setError(
@@ -67,7 +93,7 @@ function Registration({ token }: { token: string }) {
         ),
       )
       .finally(() => setBusy(false));
-  }, [token]);
+  }, [token, onVerified]);
   async function submit(resend = false) {
     setBusy(true);
     setError("");
@@ -82,7 +108,7 @@ function Registration({ token }: { token: string }) {
         setTimer(60);
       } else {
         await request("public/verify", { token, challenge, code });
-        setDone(true);
+        if (invite) onVerified(invite);
       }
     } catch (e) {
       setError((e as Error).message);
@@ -103,113 +129,102 @@ function Registration({ token }: { token: string }) {
           {invite.role}
         </h1>
       </div>
-      {done ? (
-        <div className="grid gap-3">
-          <CheckCircle2 size={32} className="text-emerald-600" />
-          <h2 className="text-xl font-semibold">You’re registered</h2>
-          <p>
-            Your email is verified. Live interviews aren’t available yet. You
-            can close this page.
-          </p>
-        </div>
-      ) : (
-        <form
-          className="grid gap-4"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void submit();
-          }}
-        >
-          <h2 className="text-xl tracking-tight font-semibold">
-            {challenge ? "Check your email" : "Verify your email"}
-          </h2>
-          {challenge ? (
-            <>
-              <label htmlFor="code" className="text-sm">
-                Enter the six-digit code sent to your email. It expires in 10
-                minutes.
-              </label>
+      <form
+        className="grid gap-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <h2 className="text-xl tracking-tight font-semibold">
+          {challenge ? "Check your email" : "Verify your email"}
+        </h2>
+        {challenge ? (
+          <>
+            <label htmlFor="code" className="text-sm">
+              Enter the six-digit code sent to your email. It expires in 10
+              minutes.
+            </label>
+            <Input
+              id="code"
+              autoComplete="one-time-code"
+              inputMode="numeric"
+              maxLength={6}
+              pattern="[0-9]{6}"
+              required
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              className="h-14 text-center tracking-[.55em] md:text-xl"
+            />
+          </>
+        ) : invite.mode === "general" ? (
+          <>
+            <label htmlFor="name">
+              Full name
               <Input
-                id="code"
-                autoComplete="one-time-code"
-                inputMode="numeric"
-                maxLength={6}
-                pattern="[0-9]{6}"
+                className="mt-2 h-11"
                 required
-                value={code}
-                onChange={(e) => setCode(e.target.value)}
-                className="h-14 text-center tracking-[.55em] md:text-xl"
+                type="text"
+                id="name"
+                maxLength={120}
+                autoComplete="name"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
               />
-            </>
-          ) : invite.mode === "general" ? (
-            <>
-              <label htmlFor="name">
-                Full name
-                <Input
-                  className="mt-2 h-11"
-                  required
-                  type="text"
-                  id="name"
-                  maxLength={120}
-                  autoComplete="name"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                />
-              </label>
-              <label htmlFor="email">
-                Email address
-                <Input
-                  type="email"
-                  required
-                  id="email"
-                  autoComplete="email"
-                  className="mt-2 h-11"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                />
-              </label>
-            </>
-          ) : (
-            <p>
-              We’ll send a one-time code to the email address your recruiter
-              provided.
-            </p>
-          )}
-          {error && (
-            <p className="text-destructive text-sm" role="alert">
-              {error}
-            </p>
-          )}
-          <ShineButton type="submit" disabled={busy}>
-            {busy ? "Please wait…" : challenge ? "Verify code" : "Send code"}
-            <ArrowRight />
-          </ShineButton>
-          {challenge && (
-            <div className="flex justify-between">
+            </label>
+            <label htmlFor="email">
+              Email address
+              <Input
+                type="email"
+                required
+                id="email"
+                autoComplete="email"
+                className="mt-2 h-11"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+            </label>
+          </>
+        ) : (
+          <p>
+            We’ll send a one-time code to the email address your recruiter
+            provided.
+          </p>
+        )}
+        {error && (
+          <p className="text-destructive text-sm" role="alert">
+            {error}
+          </p>
+        )}
+        <ShineButton type="submit" disabled={busy}>
+          {busy ? "Please wait…" : challenge ? "Verify code" : "Send code"}
+          <ArrowRight />
+        </ShineButton>
+        {challenge && (
+          <div className="flex justify-between">
+            <Button
+              variant="ghost"
+              disabled={busy || timer > 0}
+              onClick={() => submit(true)}
+              type="button"
+            >
+              {timer ? `Resend in ${timer}s` : "Resend code"}
+            </Button>
+            {invite.mode === "general" && (
               <Button
-                variant="ghost"
-                disabled={busy || timer > 0}
-                onClick={() => submit(true)}
                 type="button"
+                variant="link"
+                onClick={() => {
+                  setChallenge("");
+                  setError("");
+                }}
               >
-                {timer ? `Resend in ${timer}s` : "Resend code"}
+                Change email
               </Button>
-              {invite.mode === "general" && (
-                <Button
-                  type="button"
-                  variant="link"
-                  onClick={() => {
-                    setChallenge("");
-                    setError("");
-                  }}
-                >
-                  Change email
-                </Button>
-              )}
-            </div>
-          )}
-        </form>
-      )}
+            )}
+          </div>
+        )}
+      </form>
       <p className="flex gap-2 items-start text-sm text-muted-foreground">
         <ShieldCheck size={18} className="shrink-0" />
         Registration does not start a recording or turn on your microphone.

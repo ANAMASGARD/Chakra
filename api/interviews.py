@@ -228,6 +228,15 @@ def save(owner: Owner, payload: Save, tasks: BackgroundTasks):
                 (i.id,),
             )
         if i.status == "Archived":
+            from attempts import finalize, finish
+
+            for active in db.execute(
+                """SELECT a.id FROM attempts a JOIN candidates c
+                ON a.candidate_id=c.id WHERE c.interview_id=%s AND a.ended_at IS NULL FOR UPDATE OF a""",
+                (i.id,),
+            ).fetchall():
+                if finish(db, active["id"], "revoked"):
+                    tasks.add_task(finalize, active["id"])
             db.execute(
                 "UPDATE candidates SET token=gen_random_uuid() WHERE interview_id=%s",
                 (i.id,),
@@ -256,7 +265,15 @@ def workspace(owner: Owner):
             """SELECT c.id,c.name,c.email,c.linkedin,c.github,c.interview_id AS "interviewId",
             c.created_at AS "invitedAt", CASE WHEN i.mode='general' THEN 'Careers' ELSE 'Referral' END AS source,
             CASE WHEN i.mode='personalized' AND r.state='ready' AND i.status='Active' THEN c.token END AS token,
-            CASE WHEN i.mode='personalized' AND c.authorized_at IS NULL THEN 'Expired'
+            a.id AS "attemptId", a.ended_at AS "completedAt", j.state AS "reportState",
+            coalesce(w.camera,false) AS "waiveCamera",coalesce(w.fullscreen,false) AS "waiveFullscreen",
+            ceil(extract(epoch FROM (a.ended_at-a.started_at))/60)::int AS minutes,
+            CASE WHEN rep.score IS NOT NULL THEN jsonb_build_object('score',rep.score,'insight','Open the report to inspect the evidence.') END AS evaluation,
+            CASE WHEN d.choice IS NOT NULL THEN d.choice
+            WHEN a.ended_at IS NOT NULL AND j.state IS NULL THEN 'Incomplete'
+            WHEN a.ended_at IS NOT NULL THEN 'Review needed'
+            WHEN a.id IS NOT NULL THEN 'In progress'
+            WHEN i.mode='personalized' AND c.authorized_at IS NULL THEN 'Expired'
             WHEN r.state='failed' THEN 'Needs attention'
             WHEN r.state IN ('pending','running') THEN 'Processing'
             WHEN c.verified_at IS NOT NULL THEN 'Registered' ELSE 'Ready' END AS status,
@@ -267,6 +284,11 @@ def workspace(owner: Owner):
             FROM sources s WHERE s.candidate_id=c.id) AS materials
             FROM candidates c JOIN interviews i ON c.interview_id=i.id
             LEFT JOIN sources r ON r.candidate_id=c.id AND r.kind='resume'
+            LEFT JOIN accommodations w ON w.candidate_id=c.id
+            LEFT JOIN LATERAL (SELECT * FROM attempts WHERE candidate_id=c.id ORDER BY created_at DESC LIMIT 1) a ON true
+            LEFT JOIN evaluation_jobs j ON j.session_id=a.id
+            LEFT JOIN reports rep ON rep.session_id=a.id
+            LEFT JOIN decisions d ON d.session_id=a.id
             WHERE i.owner_id=%s ORDER BY c.created_at DESC, c.id""",
             (owner,),
         ).fetchall()

@@ -105,10 +105,13 @@ export function Dashboard({
   }, [refresh]);
   const pending = candidates.some(
     (c) =>
-      c.materials?.some(
+      ["pending", "running"].includes(c.reportState ?? "") ||
+      (c.materials?.some(
         (m) => m.state === "pending" || m.state === "running",
       ) &&
-      interviews.some((i) => i.id === c.interviewId && i.status === "Active"),
+        interviews.some(
+          (i) => i.id === c.interviewId && i.status === "Active",
+        )),
   );
   useEffect(() => {
     const interval = window.setInterval(
@@ -225,14 +228,6 @@ export function Dashboard({
       .catch((e) => toast.add({ type: "error", title: e.message }));
   }
 
-  function markReviewed(person: Candidate) {
-    setCandidates((list) =>
-      list.map((c) => (c.id === person.id ? { ...c, status: "Reviewed" } : c)),
-    );
-    notify(`You reviewed ${person.name}’s interview`, "review");
-    setPanel(null);
-  }
-
   return (
     <SidebarProvider
       style={
@@ -308,9 +303,11 @@ export function Dashboard({
           )}
           {panel?.type === "candidate" && (
             <CandidateDetails
-              person={panel.person}
+              person={
+                candidates.find((c) => c.id === panel.person.id) ?? panel.person
+              }
               role={roles.get(panel.person.interviewId)}
-              onReview={() => markReviewed(panel.person)}
+              refresh={refresh}
             />
           )}
 

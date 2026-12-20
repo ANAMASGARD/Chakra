@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/chart";
 import { TickBar } from "@/components/ui/tick-bar";
 import { PageHeading } from "../page-heading";
+import { VoiceStats } from "../report";
 import { Metric, Takeaway, WidgetHeader } from "../widgets";
 import { dailyActivity, formatDay, type Pipeline, percent } from "../workspace";
 import { useWorkspace } from "../workspace-context";
@@ -391,6 +392,7 @@ export default function Analytics() {
           onOpen={() => router.push("/dashboard/candidates?stage=Advanced")}
         />
       </div>
+      <VoiceStats />
       <div className={s.charts}>
         <TrendCard />
         <TrendCard duration />

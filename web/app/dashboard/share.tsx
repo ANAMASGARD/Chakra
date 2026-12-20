@@ -55,7 +55,7 @@ function Sharing({
   const [notice, setNotice] = useState("");
   const [sending, setSending] = useState(false);
   const url = `${window.location.origin}/invite#${token}`;
-  const text = `Register for the ${item.role} interview with Chakra (${item.duration} min): ${url}`;
+  const text = `Join the ${item.role} interview with Chakra (${item.duration} min): ${url}`;
   async function copy() {
     try {
       await navigator.clipboard.writeText(url);

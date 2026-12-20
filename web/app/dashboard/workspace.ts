@@ -53,12 +53,18 @@ export type Candidate = {
     | "In progress"
     | "Review needed"
     | "Reviewed"
-    | "Advanced";
+    | "Advanced"
+    | "Rejected"
+    | "Incomplete";
   invitedAt: string;
   scheduledAt?: string;
   completedAt?: string;
   minutes?: number;
-  evaluation?: Evaluation;
+  evaluation?: { score: number; insight: string };
+  attemptId?: string;
+  reportState?: string;
+  waiveCamera?: boolean;
+  waiveFullscreen?: boolean;
 };
 
 export type Activity = {
@@ -99,7 +105,8 @@ export function percent(count: number, total: number) {
 export function getPipeline(candidates: Candidate[]) {
   const advanced = candidates.filter((c) => c.status === "Advanced").length;
   const reviewed =
-    candidates.filter((c) => c.status === "Reviewed").length + advanced;
+    candidates.filter((c) => c.status === "Reviewed" || c.status === "Rejected")
+      .length + advanced;
   const pending = candidates.filter((c) => c.status === "Review needed").length;
   const completed = reviewed + pending;
   const started =
