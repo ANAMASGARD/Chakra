@@ -124,6 +124,18 @@ Replaced the dashboard placeholder with six routes under the existing Clerk-prot
 
 **Verification.** The production build, TypeScript and changed-file lint passed. Full lint still reports pre-existing errors in shared components, a hook and local build output. Browser checks with a mock recruiter covered desktop and mobile navigation, keyboard shortcuts, filters, CSV export, review updates and theme persistence. Signed-out requests to the protected workspace redirected to Clerk. The retired Jobs, Offers, Feedback and AI Insights URLs returned 404.
 
+### 5. Create Interview flow (2026-12-20)
+
+Recruiters now create and edit interviews in a three-step dialog. The form keeps entered values when moving between steps and uses the dashboard’s light and dark themes and shared shine buttons.
+
+1. **Details** — Enter a role title, choose a duration from 15 to 60 minutes and optionally describe the role. The candidate preview updates as the recruiter types, introduces Chakra as the AI interviewer and explains that recording and transcription require consent.
+2. **Rubric** — Choose suggested skills based on the role, enter custom criteria or paste one per line. The editor removes duplicates and includes the last typed skill even if the recruiter skips **Add**.
+3. **Review** — Check the setup and jump back to edit either section. A title is enough to save a draft at any step. Activation also requires at least one skill. Editing a paused interview keeps it paused.
+
+Saving a new interview or draft opens `/dashboard/interviews`. Changes stay in the sample workspace until reload. The preview sends no invitations, collects no consent and records no audio.
+
+**Verification.** The production build, TypeScript and dashboard lint passed. Browser checks with a mock recruiter covered mobile and desktop layouts, both themes, keyboard navigation, validation, drafts, activation and edits. Axe reported no violations across the three steps. Full web lint still reports 35 existing errors in shared components, a hook and generated build output.
+
 ---
 
 ## Repository map (agent quick reference)
@@ -134,6 +146,7 @@ Replaced the dashboard placeholder with six routes under the existing Clerk-prot
 | `web/app/page.tsx`, `web/app/_landing/` | Homepage, navigation, sample scorecard, and landing page styles |
 | `web/public/landing/` | Chakra wordmark, hero ornament, and technology logos |
 | `web/app/dashboard/` | Protected recruiter routes, sidebar, forms, dialogs and shared workspace state |
+| `web/app/dashboard/interview-form.tsx`, `rubric-editor.tsx`, `interview-preview.tsx` | Interview setup, skill selection, candidate preview and recruiter review |
 | `web/app/dashboard/workspace.ts`, `sample-workspace.ts` | Interview and candidate types, derived metrics and fictional records |
 | `web/components/ui/`, `web/components/charts/`, `web/components/shine.tsx` | Shared controls, charts and primary actions |
 | `web/public/dashboard/` | Sample candidate portraits |
@@ -162,7 +175,8 @@ Replaced the dashboard placeholder with six routes under the existing Clerk-prot
 | `fdebe78` | Clerk auth UI, dashboard redirect, proxy, shadcn |
 | `2633955` | Neon link, `neon.ts`, Drizzle, health routes, README Neon section |
 | `7c651a2` | Responsive homepage, Clerk account actions, and interactive sample scorecard |
-| `feat(web): build the Chakra recruiter dashboard` | Recruiter navigation, interviews, candidate pipeline, reviews, analytics and settings |
+| `0c03b29` | Recruiter navigation, interviews, candidate pipeline, reviews, analytics and settings |
+| `feat(web): guide recruiters through interview creation` | Three-step interview setup, rubric editor, candidate preview and draft activation |
 
 Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
@@ -170,7 +184,8 @@ Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
 ## Not done yet (intentional gaps)
 
-- **Recruiter data** — connect the workspace to authorized FastAPI endpoints for interviews, candidates, invitations and review decisions. Persist changes and derive analytics from recorded events.
+- **Interview setup** — persist drafts, role context, duration, rubric and status through authorized FastAPI endpoints. Validate activation on the server and generate shareable candidate links.
+- **Recruiter data** — connect candidates, invitations and review decisions to FastAPI and derive analytics from recorded events.
 - **Interview reports** — the homepage scorecard and dashboard reviews use local examples. Live scoring and transcript verification still need the interview and reporting APIs.
 - **FastAPI ↔ Clerk verification**, room tokens, interview state, checkpoints, reports (per `AGENTS.md`).
 - **LiveKit agent** end-to-end with Gnani stack in production room.

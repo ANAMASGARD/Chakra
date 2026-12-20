@@ -3,6 +3,7 @@ export type InterviewStatus = "Draft" | "Active" | "Paused" | "Archived";
 export type Interview = {
   id: string;
   role: string;
+  context?: string;
   duration: number;
   rubric: string;
   status: InterviewStatus;
@@ -11,7 +12,7 @@ export type Interview = {
 
 export type InterviewInput = Pick<
   Interview,
-  "role" | "duration" | "rubric" | "status"
+  "role" | "context" | "duration" | "rubric" | "status"
 >;
 
 export type Evaluation = {

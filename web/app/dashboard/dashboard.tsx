@@ -111,10 +111,12 @@ export function Dashboard({
       id: item?.id ?? crypto.randomUUID(),
     };
     setInterviews((list) => [next, ...list.filter((i) => i.id !== next.id)]);
-    notify(
-      `${next.role} ${next.status === "Draft" ? "draft saved" : item ? "updated" : "created"}`,
-    );
+    let result = item ? "updated" : "created";
+    if (next.status === "Draft") result = "draft saved";
+    else if (item?.status === "Draft") result = "activated";
+    notify(`${next.role} ${result}`);
     setPanel(null);
+    if (!item && panel?.type === "form") router.push("/dashboard/interviews");
   }
 
   function manage(action: InterviewAction, item: Interview) {
