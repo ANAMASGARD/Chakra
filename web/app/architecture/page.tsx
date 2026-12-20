@@ -6,8 +6,8 @@ import {
   Radio,
   ShieldCheck,
 } from "lucide-react";
-import Image from "next/image";
 import Link from "next/link";
+import { ChakraLogo } from "@/components/chakra-logo";
 import { display, sans } from "../fonts";
 
 export const metadata = {
@@ -94,13 +94,8 @@ export default function Architecture() {
     >
       <article className="mx-auto max-w-5xl px-5 pb-20 sm:px-8">
         <header className="flex items-center justify-between py-7">
-          <Link href="/">
-            <Image
-              src="/landing/chakra.svg"
-              alt="Chakra home"
-              width={112}
-              height={28}
-            />
+          <Link href="/" aria-label="Chakra home">
+            <ChakraLogo className="w-[min(39vw,9.5rem)]" />
           </Link>
           <a className="text-sm underline underline-offset-4" href="#scale">
             Capacity estimate ↓

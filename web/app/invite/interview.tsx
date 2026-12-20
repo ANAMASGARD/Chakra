@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ChakraLogo } from "@/components/chakra-logo";
 import { ShineButton } from "@/components/shine";
 import { Button } from "@/components/ui/button";
 import { request } from "../dashboard/api";
@@ -451,7 +452,7 @@ export default function Interview({
   return (
     <main data-recruiter="" className={s.shell}>
       <header className={s.header}>
-        <strong>chakra</strong>
+        <ChakraLogo className={s.logo} />
         <span>
           {invite.role} · {invite.duration} min
         </span>

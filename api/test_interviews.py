@@ -345,6 +345,44 @@ def test_resend_contract(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    "variables, value",
+    [
+        ({"LOGIN_CODE": "021456"}, "021456"),
+        (
+            {"INVITE_URL": "https://example.org/invite#abc"},
+            "https://example.org/invite#abc",
+        ),
+    ],
+)
+def test_branded_email(monkeypatch, variables, value):
+    import base64
+
+    import resend
+
+    monkeypatch.setenv("RESEND_API_KEY", uuid4().hex)
+    monkeypatch.setenv("RESEND_FROM", "sender@example.org")
+    sent = {}
+
+    def capture(params, options):
+        sent.update(params)
+        return {"id": "test"}
+
+    monkeypatch.setattr(resend.Emails, "send", capture)
+    body = f"Test <img src=x>\n{value}"
+    invitations.send_email(
+        "recipient@example.org", "Chakra", body, "test", None, variables
+    )
+    assert sent["text"] == body
+    assert "&lt;img src=x&gt;" in sent["html"]
+    assert (
+        f'href="{value}"' if "INVITE_URL" in variables else f">{value}</strong>"
+    ) in sent["html"]
+    (logo,) = sent["attachments"]
+    assert f"cid:{logo['content_id']}" in sent["html"]
+    assert base64.b64decode(logo["content"]).startswith(b"\x89PNG")
+
+
 def test_clerk_validation(monkeypatch):
     import time
     from types import SimpleNamespace

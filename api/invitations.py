@@ -1,9 +1,12 @@
+import base64
 import hashlib
 import hmac
 import logging
 import os
 import secrets
 import time
+from html import escape
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import resend
@@ -25,6 +28,48 @@ def digest(value):
     ).hexdigest()
 
 
+def branded_email(subject, body, variables):
+    # Embed the mark so the recipient never needs access to a local web server.
+    logo = Path(__file__).with_name("chakra.png").read_bytes()
+    message = escape(body).replace("\n", "<br>")
+    if "INVITE_URL" in variables:
+        url = escape(variables["INVITE_URL"])
+        message = message.replace(
+            url,
+            f'<a style="color:#3331a5;font-weight:bold" href="{url}">Open interview</a>',
+        )
+    elif "LOGIN_CODE" in variables:
+        code = escape(variables["LOGIN_CODE"])
+        message = message.replace(
+            code,
+            f'<strong style="font-size:22px;letter-spacing:3px">{code}</strong>',
+            1,
+        )
+    return {
+        "html": f"""
+        <div style="max-width:520px;margin:auto;font:16px/1.6 Arial,sans-serif;color:#171939">
+          <table role="presentation" cellpadding="0" cellspacing="0">
+            <tr>
+              <td bgcolor="#171939" style="border-radius:10px;padding:5px">
+                <img src="cid:chakra-logo" width="32" height="32" alt="" style="display:block">
+              </td>
+              <td style="padding-left:9px;font-size:28px;font-weight:bold;letter-spacing:-1px">chakra</td>
+            </tr>
+          </table>
+          <h1 style="font-size:22px;margin:24px 0 12px">{escape(subject)}</h1>
+          <p>{message}</p>
+        </div>""",
+        "text": body,
+        "attachments": [
+            {
+                "filename": "chakra.png",
+                "content_id": "chakra-logo",
+                "content": base64.b64encode(logo).decode("ascii"),
+            }
+        ],
+    }
+
+
 def send_email(to, subject, body, key, template=None, variables=None):
     sender = os.getenv("RESEND_FROM")
     secret = os.getenv("RESEND_API_KEY")
@@ -37,7 +82,7 @@ def send_email(to, subject, body, key, template=None, variables=None):
     if template:
         params["template"] = {"id": template, "variables": variables or {}}
     else:
-        params["text"] = body
+        params.update(branded_email(subject, body, variables or {}))
     for attempt in range(3):
         try:
             result = resend.Emails.send(params, {"idempotency_key": str(key)})

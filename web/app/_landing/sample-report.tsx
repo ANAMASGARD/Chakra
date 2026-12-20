@@ -1,3 +1,4 @@
+import { ChakraLogo } from "@/components/chakra-logo";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const examples = [
@@ -35,6 +36,7 @@ const examples = [
 export function SampleReport() {
   return (
     <section id="scorecards" tabIndex={-1} className="scroll-mt-10">
+      <ChakraLogo className="mx-auto mb-4 w-32" />
       <h2>Sample scorecard</h2>
       <p className="mt-4 text-center text-neutral-600">
         Explore a fictional interview for a backend engineer role.

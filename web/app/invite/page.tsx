@@ -2,6 +2,7 @@
 import { ArrowRight, Clock3, ShieldCheck } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useEffect, useState } from "react";
+import { ChakraLogo } from "@/components/chakra-logo";
 import { ShineButton } from "@/components/shine";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -51,7 +52,7 @@ export default function InvitePage() {
       data-recruiter=""
     >
       <section className="rounded-[2rem] bg-card border p-6 sm:p-10 shadow-lg max-w-md w-[calc(100vw-2rem)] grid gap-6">
-        <span className="font-semibold text-3xl tracking-[-.07em]">chakra</span>
+        <ChakraLogo className="w-36" />
         {token && (
           <Registration key={token} token={token} onVerified={setVerified} />
         )}

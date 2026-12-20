@@ -30,10 +30,9 @@
   max-width: 1260px;
   font-size: 0.94rem;
 }
-.header strong {
-  font-size: 1.85rem;
-  letter-spacing: -0.075em;
-  color: #0f1628;
+.logo {
+  width: clamp(7rem, 29vw, 9rem);
+  flex-shrink: 0;
 }
 .header span {
   text-align: right;
@@ -251,7 +250,9 @@
     --foreground: white;
     color: white;
   }
-  .header strong,
+  .logo {
+    filter: invert(1);
+  }
   .setup p,
   .shell small {
     color: #d8e0f6;

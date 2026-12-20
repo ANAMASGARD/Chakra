@@ -1,6 +1,6 @@
 import { Show, UserButton } from "@clerk/nextjs";
-import Image from "next/image";
 import { Suspense } from "react";
+import { ChakraLogo } from "@/components/chakra-logo";
 import { ShineLink } from "@/components/shine";
 import styles from "./landing.module.css";
 import { MobileMenu } from "./mobile-menu";
@@ -29,14 +29,7 @@ export function LandingHeader() {
     <header className={styles.navbar}>
       <MobileMenu links={links} />
       <a href="#top" className="justify-self-start" aria-label="Chakra home">
-        <Image
-          src="/landing/chakra.svg"
-          alt="Chakra"
-          width={122}
-          height={30}
-          loading="eager"
-          className="h-auto w-[min(24vw,6.9em)]"
-        />
+        <ChakraLogo className="w-[min(30vw,9.4em)]" />
       </a>
       <nav aria-label="Main navigation" className="hidden gap-[2.15em] lg:flex">
         {links.map(({ href, label }) => (

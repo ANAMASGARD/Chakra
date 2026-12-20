@@ -9,10 +9,10 @@ import {
   WandSparkles,
   X,
 } from "lucide-react";
-import Image from "next/image";
 import Link from "next/link";
 import { useSelectedLayoutSegment } from "next/navigation";
 import { useState } from "react";
+import { ChakraLogo } from "@/components/chakra-logo";
 import { Button } from "@/components/ui/button";
 import {
   DialogContent,
@@ -86,14 +86,7 @@ export function RecruiterSidebar({ openSearch }: { openSearch: () => void }) {
         <SidebarHeader>
           <div className="flex items-center justify-between gap-3">
             <Link href="/" aria-label="Chakra home">
-              <Image
-                className={nav.logo}
-                width={118}
-                height={29}
-                src="/landing/chakra.svg"
-                alt="Chakra"
-                loading="eager"
-              />
+              <ChakraLogo className={nav.logo} />
             </Link>
             {isMobile ? (
               <Button
