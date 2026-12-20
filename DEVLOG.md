@@ -222,6 +222,14 @@ The private `session_context` lookup checks registration and interview access ag
 
 **Test isolation.** An earlier desktop capture included a browser tab outside the intended test window. The temporary clip and extracted frame were removed. Automated screen tests should supply generated video tracks and keep access to the desktop disabled.
 
+**Production release.** Commit `9d7e79b` shipped to [FastAPI](https://vercel.com/anamasgards-projects/chakra-api/C66CJSqUwmkK6UmioY9gU7dmysPX) and [Next.js](https://vercel.com/anamasgards-projects/chakra-web/5koPWmnRrUCNGVhdrwDpAqP9M8ww). LiveKit Cloud reported worker `chakra` version `5nDqGuoQXhR5` running in `ap-south`. The Simli key is a worker secret. FastAPI returned HTTP 200 on health and 401 for anonymous workspace access. The main site, invitation, architecture page and both preset images loaded.
+
+**Hosted rehearsal.** A temporary Clerk development user created a general interview through the deployed API. Resend accepted a separate request to its test address. The send-only key cannot read an inbox, so the candidate used an isolated outbox with Chakra’s code generator and submitted the code to the hosted verification endpoint. Generated camera, microphone and screen tracks kept the desktop and real candidate data out of the call.
+
+- LiveKit received Simli audio and a 1366 × 768 H.264 track. The hosted interview reached the end screen with four distinct saved turns, including two candidate answers. Three report citations matched the candidate transcript and timestamps. The recruiter saved a review.
+- Anonymous replay returned 401. Owner-authorized byte ranges returned 206 and the full MP4 decoded with 1280 × 720 video and AAC audio. Deletion revoked playback with 404 and the API confirmed storage cleanup. The temporary interview records and Clerk test user were removed.
+- The automated Chromium build lacked an H.264 decoder. The hosted run verified publication only for avatar video. In a separate offline Chrome check, a local LiveKit server sent synthetic H.264 video. Chrome displayed moving interviewer and webcam feeds, switched to the voice orb with the microphone and inset still active, and paused successfully. This leaves live Simli rendering and lip sync unverified in the hosted browser.
+
 ---
 
 ## Repository map (agent quick reference)
@@ -280,7 +288,7 @@ The private `session_context` lookup checks registration and interview access ag
 | `61298ab` | Recruiter persistence, candidate imports, pgvector retrieval, Resend registration and Vercel deployment |
 | `f5c74ca` | GitHub enrichment, LinkedIn PDF fallback, shared quota handling and verified retrieval |
 | `a22216e` | LiveKit interviews, reconnect recovery, R2 recording, transcript citations and recruiter decisions |
-| `feat: add bilingual Simli interviews and screen-first device checks` | Consented video, LiveKit controls, live captions and setup recovery |
+| `9d7e79b` | Consented video, LiveKit controls, live captions and setup recovery |
 
 Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
@@ -288,18 +296,18 @@ Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
 ## Not done yet (intentional gaps)
 
-- The deployed app uses Clerk development credentials. A full signed-in production run with a real inbox is still pending.
+- The deployed app uses Clerk development credentials. Real inbox delivery and code entry together still need a hosted check.
 - The hosted API and daily maintenance job are deployed. A continuously running hosted processing worker and delivery-event tracking remain open.
 - GitHub runs anonymously until a dedicated public-read token is configured. Monitor quota delays and processing latency before increasing import volume.
-- The hosted worker is running. A fully hosted interview with webcam, hosted email verification and live personalized retrieval remains untested. Concurrent capacity is a projection.
+- Live personalized retrieval, visible Simli lip sync, Hindi speech and both voice choices together still need hosted verification. Concurrent capacity is a projection.
 - Plan versioned migrations for the FastAPI schema and the separate Drizzle schema before evolving production data.
 
 ---
 
 ## Suggested next steps for agents
 
-1. Exercise the hosted flow from recruiter sign-in to registration using a controlled candidate account. Confirm that a second candidate cannot access the first candidate's materials.
-2. With separate live-test approval, check personalized retrieval, webcam inset, re-sharing and a worker replacement in a test room. Verify that device checks stay out of the transcript.
+1. Use a controlled inbox for the next hosted registration test. Confirm that a second candidate cannot access the first candidate's materials.
+2. With separate live-test approval, use an H.264-capable browser to check avatar rendering, bilingual speech, personalized retrieval, re-sharing and worker replacement. Verify that device checks stay out of the transcript.
 3. Compare speech recognition against audio across accents and technical terms. Benchmark consented sessions at increasing concurrency before raising limits.
 
 When you complete a milestone, add a dated subsection under **What was implemented** and update **Not done yet**.
