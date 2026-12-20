@@ -8,6 +8,7 @@ import {
   Track,
 } from "livekit-client";
 import { request } from "../dashboard/api";
+import { FramingCheck } from "./framing";
 import type { Invite } from "./page";
 
 export type Turn = {
@@ -20,7 +21,16 @@ export type Turn = {
 };
 export type Waivers = { camera: boolean; fullscreen: boolean };
 export type Mode = "none" | "audio" | "screen";
+export type Interviewer = "mateo" | "zahra";
+export const voiceOnlyKey = (id: string) => `chakra-voice-only-${id}`;
 export type Attempt = Invite & {
+  candidateName: string;
+  interviewer: Interviewer;
+  avatarAllowed: boolean;
+  workerIdentity: string | null;
+  waitingForAudio: boolean;
+  speakerIdentity: string | null;
+  output: "pending" | "voice" | "avatar";
   id: string;
   waivers: Waivers;
   state: "joining" | "running" | "paused" | "finished";
@@ -42,66 +52,6 @@ function preview(track: MediaStreamTrack) {
   return video;
 }
 
-// Only one video uplink. Desktop sound never enters the recording.
-export async function share(
-  camera: LocalVideoTrack | undefined,
-  stopped: () => void,
-) {
-  const stream = await navigator.mediaDevices.getDisplayMedia({
-    video: { displaySurface: "monitor" },
-    audio: false,
-  });
-  const display = stream.getVideoTracks()[0];
-  const screen = preview(display);
-  const inset = camera ? preview(camera.mediaStreamTrack) : null;
-  let timer = 0;
-  let composite: MediaStreamTrack | undefined;
-  const close = () => {
-    window.clearInterval(timer);
-    display.removeEventListener("ended", stopped);
-    display.stop();
-    composite?.stop();
-    screen.srcObject = null;
-    if (inset) inset.srcObject = null;
-  };
-  try {
-    if (display.getSettings().displaySurface !== "monitor")
-      throw Error("Select Entire Screen in the browser picker.");
-    display.addEventListener("ended", stopped, { once: true });
-    await screen.play();
-    if (!inset) return { track: display, close };
-    await inset.play();
-    const canvas = document.createElement("canvas");
-    canvas.width = 1280;
-    canvas.height = 720;
-    const ctx = canvas.getContext("2d", { alpha: false });
-    if (!ctx) throw Error("Screen capture is unavailable on this browser.");
-    const draw = () => {
-      const zoom = Math.min(
-        canvas.width / screen.videoWidth,
-        canvas.height / screen.videoHeight,
-      );
-      const w = screen.videoWidth * zoom,
-        h = screen.videoHeight * zoom;
-      ctx.fillStyle = "#101521";
-      ctx.fillRect(0, 0, 1280, 720);
-      ctx.drawImage(screen, (1280 - w) / 2, (720 - h) / 2, w, h);
-      const height = Math.min(
-        180,
-        (208 * inset.videoHeight) / inset.videoWidth,
-      );
-      ctx.drawImage(inset, 1056, 704 - height, 208, height);
-    };
-    draw();
-    timer = window.setInterval(draw, 1000 / 15);
-    composite = canvas.captureStream(15).getVideoTracks()[0];
-    return { track: composite, close };
-  } catch (error) {
-    close();
-    throw error;
-  }
-}
-
 export type PauseReason =
   | "camera"
   | "face"
@@ -109,19 +59,22 @@ export type PauseReason =
   | "hidden"
   | "disconnect"
   | "screen"
+  | "pause"
   | "devices";
 export class Devices {
+  voiceOnlyRequested = false;
   mic?: LocalAudioTrack;
   camera?: LocalVideoTrack;
-  display?: Awaited<ReturnType<typeof share>>;
+  display?: MediaStreamTrack;
   room?: Room;
-  detector?: import("@mediapipe/tasks-vision").FaceDetector;
+  framing?: FramingCheck;
   frame?: HTMLVideoElement;
   private audio?: AudioContext;
   private meter?: AnalyserNode;
   private generation = 0;
+  private framingTimeout?: number;
   async open(camera: boolean, videoId: string, audioId: string) {
-    this.close();
+    this.closeInputs();
     const generation = this.generation;
     const track = await createLocalAudioTrack({
       deviceId: audioId || undefined,
@@ -138,6 +91,7 @@ export class Devices {
     this.meter = audio.createAnalyser();
     this.meter.fftSize = 4096;
     await audio.resume();
+    if (generation !== this.generation) return;
     audio
       .createMediaStreamSource(new MediaStream([track.mediaStreamTrack]))
       .connect(this.meter);
@@ -153,22 +107,20 @@ export class Devices {
       this.camera = video;
       this.frame = preview(video.mediaStreamTrack);
       await this.frame.play();
-      const { FaceDetector, FilesetResolver } = await import(
-        "@mediapipe/tasks-vision"
-      );
-      const detector = await FaceDetector.createFromOptions(
-        await FilesetResolver.forVisionTasks("/vision"),
-        {
-          baseOptions: { modelAssetPath: "/blaze_face_short_range.tflite" },
-          runningMode: "VIDEO",
-          minDetectionConfidence: 0.55,
-        },
-      );
-      if (generation !== this.generation) {
-        detector.close();
-        return;
-      }
-      this.detector = detector;
+      if (generation !== this.generation) return;
+      // Show the camera immediately. Only model startup has a deadline, so
+      // candidates can take as long as they need to grant permissions.
+      this.framingTimeout = window.setTimeout(() => {
+        if (this.generation === generation) this.framing = new FramingCheck();
+      }, 8000);
+      void FramingCheck.create().then((framing) => {
+        if (generation !== this.generation || this.framing) {
+          framing.close();
+          return;
+        }
+        clearTimeout(this.framingTimeout);
+        this.framing = framing;
+      });
     }
   }
   level() {
@@ -180,15 +132,8 @@ export class Devices {
     return peak;
   }
   face() {
-    if (!this.frame) return !this.camera;
-    if (!this.detector || this.frame.readyState < 2) return false;
-    const faces = this.detector.detectForVideo(
-      this.frame,
-      performance.now(),
-    ).detections;
     return (
-      faces.length === 1 &&
-      (faces[0].boundingBox?.width ?? 0) > this.frame.videoWidth * 0.12
+      this.framing?.accepted(this.frame, this.camera?.mediaStreamTrack) ?? false
     );
   }
   async connect(client: string, pause: (reason: PauseReason) => void) {
@@ -216,7 +161,7 @@ export class Devices {
       source: Track.Source.Microphone,
     });
     if (this.display)
-      await room.localParticipant.publishTrack(this.display.track, {
+      await room.localParticipant.publishTrack(this.display, {
         source: Track.Source.ScreenShare,
         simulcast: false,
       });
@@ -225,26 +170,38 @@ export class Devices {
         client,
         id: crypto.randomUUID(),
         kind: "ready",
+        waitForAudio: true,
       });
     return room;
   }
-  close() {
+  // Device retries must keep the separately authorized screen alive.
+  closeInputs() {
     this.generation++;
-    const room = this.room;
-    this.room = undefined;
-    this.display?.close();
-    this.display = undefined;
+    clearTimeout(this.framingTimeout);
     this.mic?.stop();
     this.camera?.stop();
     if (this.frame) this.frame.srcObject = null;
     this.frame = undefined;
     this.mic = undefined;
     this.camera = undefined;
-    this.detector?.close();
-    this.detector = undefined;
+    this.framing?.close();
+    this.framing = undefined;
     void this.audio?.close();
     this.audio = undefined;
     this.meter = undefined;
+  }
+  closeDisplay() {
+    if (this.display) {
+      this.display.onended = null;
+      this.display.stop();
+      this.display = undefined;
+    }
+  }
+  close() {
+    const room = this.room;
+    this.room = undefined;
+    this.closeDisplay();
+    this.closeInputs();
     if (room) void room.disconnect();
   }
 }

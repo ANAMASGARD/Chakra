@@ -47,6 +47,9 @@ async def call(action):
 
 
 def dispatch(session, replace=False):
+    # Local rehearsals can share the project without dispatching a hosted worker.
+    agent_name = os.environ.get("CHAKRA_AGENT_NAME") or "chakra"
+
     async def ensure(lk):
         room = room_name(session)
         try:
@@ -56,14 +59,14 @@ def dispatch(session, replace=False):
                 raise
             entries = []
         for entry in entries:
-            if entry.agent_name == "chakra":
+            if entry.agent_name == agent_name:
                 if not replace:
                     return
                 await lk.agent_dispatch.delete_dispatch(entry.id, room)
         await lk.agent_dispatch.create_dispatch(
             api.CreateAgentDispatchRequest(
                 room=room,
-                agent_name="chakra",
+                agent_name=agent_name,
                 metadata=json.dumps({"attempt": str(session)}),
             )
         )

@@ -84,6 +84,114 @@ def begin(client, payload):
     return sid, worker, headers
 
 
+@pytest.mark.parametrize("choice", ["mateo", "zahra"])
+def test_avatar_session(flow, choice):
+    c, p = flow
+    assert c.post(PUBLIC + "start", json=p | {"avatar": True}).status_code == 422
+    p |= {"policy": "voice-v2", "interviewer": choice, "avatar": True}
+    assert (
+        c.post(PUBLIC + "start", json=p | {"interviewer": "custom"}).status_code == 422
+    )
+    _, worker, headers = begin(c, p)
+    assert c.post(PUBLIC + "start", json=p | {"avatar": False}).status_code == 409
+    current = c.get(PUBLIC + "current").json()
+    assert current["candidateName"] == "Tester"
+    assert current["interviewer"] == choice
+
+    def pulse(output):
+        res = c.post(worker + "heartbeat", headers=headers, json={"output": output})
+        assert res.is_success, res.text
+        return res.json()
+
+    def signal(kind):
+        res = c.post(
+            PUBLIC + "events",
+            json={"kind": kind, "client": p["client"], "id": str(uuid4())},
+        )
+        assert res.is_success, res.text
+        return res.json()
+
+    assert pulse("pending")["deadline"] is None
+    live = pulse("avatar")
+    assert live["state"] == "running" and live["speakerIdentity"].startswith("avatar-")
+    assert signal("pause")["state"] == "paused"
+    assert pulse("avatar")["state"] == "paused"
+    signal("ready")
+    assert pulse("avatar")["deadline"] == live["deadline"]
+    signal("voice_only")
+    assert pulse("avatar")["state"] != "running"
+    voice = pulse("voice")
+    assert voice["state"] == "running" and voice["speakerIdentity"] == "agent1"
+    assert voice["deadline"] == live["deadline"]
+    assert not voice["avatarAllowed"]
+
+
+def test_wait_for_audio_subscription_before_speaking(flow):
+    c, payload = flow
+    _, path, headers = begin(c, payload | {"policy": "voice-v2", "avatar": True})
+
+    def signal(kind, **extra):
+        return c.post(
+            PUBLIC + "events",
+            json={
+                "id": str(uuid4()),
+                "client": payload["client"],
+                "kind": kind,
+                **extra,
+            },
+        )
+
+    def pulse(output):
+        return c.post(
+            path + "heartbeat", headers=headers, json={"output": output}
+        ).json()
+
+    assert signal("ready", waitForAudio=True).is_success
+    avatar = pulse("avatar")
+    assert avatar["deadline"] is None
+    assert avatar["waitingForAudio"]
+    assert signal("listening", speaker="agent1").status_code == 409
+    assert signal("listening", speaker=avatar["speakerIdentity"]).is_success
+    live = pulse("avatar")
+    assert live["state"] == "running"
+    voice = pulse("voice")
+    assert voice["state"] == "paused" and voice["waitingForAudio"]
+    assert signal("listening", speaker="agent1").is_success
+    resumed = pulse("voice")
+    assert resumed["state"] == "running" and resumed["deadline"] == live["deadline"]
+    signal("pause")
+    assert signal("listening", speaker="agent1").status_code == 409
+    assert pulse("voice")["state"] == "paused"
+
+
+def test_verified_return_preserves_original_attempt_and_consent(flow):
+    c, p = flow
+    body = {"client": p["client"]}
+    setup = c.post(PUBLIC + "recover", json=body)
+    assert setup.status_code == 200 and setup.json()["attempt"] is None
+    sid, worker, h = begin(c, p)
+    deadline = c.post(worker + "heartbeat", headers=h, json={}).json()["deadline"]
+    assert c.post(PUBLIC + "recover", json={"client": str(uuid4())}).status_code == 409
+    recovered = c.post(PUBLIC + "recover", json=body).json()["attempt"]
+    assert recovered["id"] == sid and recovered["deadline"] == deadline
+    assert not recovered["avatarAllowed"] and recovered["interviewer"] == "zahra"
+
+
+def test_voice_by_default_and_no_consent_upgrade(flow):
+    c, p = flow
+    _sid, worker, headers = begin(c, p | {"policy": "voice-v2"})
+    assert c.get(PUBLIC + "current").json()["interviewer"] == "mateo"
+    assert not c.post(
+        worker + "heartbeat", headers=headers, json={"output": "avatar"}
+    ).json()["avatarAllowed"]
+    assert (
+        c.post(worker + "heartbeat", headers=headers, json={"output": "voice"}).json()[
+            "state"
+        ]
+        == "running"
+    )
+
+
 def test_consent_and_accommodations(flow):
     c, p = flow
     assert c.post(PUBLIC + "start", json=p | {"transcript": False}).status_code == 422
@@ -102,6 +210,61 @@ def test_consent_and_accommodations(flow):
     ).is_success
     assert c.post(PUBLIC + "start", json=p | {"cameraReady": False}).is_success
     assert c.post(PUBLIC + "join", json={"client": str(uuid4())}).status_code == 409
+
+
+def test_control_is_not_an_answer_or_evidence(flow):
+    c, p = flow
+    _, worker, h = begin(c, p)
+    c.post(worker + "heartbeat", headers=h).raise_for_status()
+    turn = {
+        "id": "language",
+        "speaker": "candidate",
+        "complete": True,
+        "content": "Switch to Hindi",
+        "start": 0,
+        "end": 1,
+        "topic": 0,
+        "probes": 0,
+        "control": True,
+        "language": "hi-IN",
+        "preference": "hi-IN",
+    }
+    c.post(worker + "turns", json=turn, headers=h).raise_for_status()
+    saved = c.get(PUBLIC + "current").json()["turns"]
+    assert saved[0]["control"]
+    with pytest.raises(ValueError, match="Unsupported citation"):
+        reports.validate(
+            ["SQL"],
+            saved,
+            [
+                {
+                    "skill": "SQL",
+                    "score": 5,
+                    "rationale": "r",
+                    "strength": "",
+                    "gap": "",
+                    "citations": [{"turn": "language", "quote": "Switch to Hindi"}],
+                }
+            ],
+        )
+
+
+def test_recorder_follows_current_output(monkeypatch):
+    for name in ("ENDPOINT_URL", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"):
+        monkeypatch.setenv("R2_" + name, "test")
+    a = {
+        "id": uuid4(),
+        "worker_identity": "worker",
+        "recording": "screen",
+        "checkpoint": {"output": "avatar", "avatarIdentity": "avatar-1"},
+    }
+    for mode, identity in [("avatar", "avatar-1"), ("voice", "worker")]:
+        a["checkpoint"]["output"] = mode
+        req = recordings.capture(a, uuid4())
+        assert [r.participant_identity for r in req.media.audio.routes] == [
+            rooms.identity(a["id"]),
+            identity,
+        ]
 
 
 def test_personalized_worker_access(flow, workspace, monkeypatch):  # noqa: F811

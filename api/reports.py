@@ -19,8 +19,10 @@ router = APIRouter()
 
 def turns(db, session):
     return db.execute(
-        """SELECT turn_id AS id,speaker,content,start_ms AS start,end_ms AS "end",complete
-        FROM turns WHERE session_id=%s ORDER BY seq""",
+        """SELECT turn_id AS id,speaker,content,start_ms AS start,end_ms AS "end",complete,
+         EXISTS(SELECT 1 FROM attempt_events e WHERE e.session_id=t.session_id
+                AND e.event_id=t.turn_id || ':control' AND e.kind='control') AS control
+        FROM turns t WHERE session_id=%s ORDER BY seq""",
         (session,),
     ).fetchall()
 
@@ -41,7 +43,9 @@ class Skill(BaseModel):
 
 def validate(rubric, transcript, items):
     evidence = {
-        t["id"]: t for t in transcript if t["speaker"] == "candidate" and t["complete"]
+        t["id"]: t
+        for t in transcript
+        if t["speaker"] == "candidate" and t["complete"] and not t.get("control")
     }
     results = []
     if len(items) != len(rubric):
@@ -61,7 +65,7 @@ def validate(rubric, transcript, items):
 
 
 def assess(rubric, transcript):
-    usable = [t for t in transcript if t["complete"]]
+    usable = [t for t in transcript if t["complete"] and not t.get("control")]
     if not any(t["speaker"] == "candidate" for t in usable):
         return [
             {

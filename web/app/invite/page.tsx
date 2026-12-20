@@ -35,8 +35,16 @@ export default function InvitePage() {
     window.addEventListener("hashchange", read);
     return () => window.removeEventListener("hashchange", read);
   }, []);
-  const details = verified ?? resume;
-  if (details) return <Interview invite={details} resume={resume} />;
+  const details = resume ?? verified;
+  if (details)
+    return (
+      <Interview
+        key={resume?.id ?? "setup"}
+        invite={details}
+        resume={resume}
+        onRecover={setResume}
+      />
+    );
   return (
     <main
       className="min-h-dvh grid place-content-center p-4 bg-gradient-to-b from-[#ffbf8e] via-[#c9d7ff] to-white"

@@ -1,73 +1,177 @@
 "use client";
 import {
-  RoomAudioRenderer,
+  AudioTrack,
   RoomContext,
-  useConnectionQualityIndicator,
+  useAudioPlayback,
+  useLocalParticipant,
+  useTracks,
   useVoiceAssistant,
+  VideoTrack,
 } from "@livekit/components-react";
-import { type Room, RoomEvent } from "livekit-client";
 import {
-  Mic,
-  MicOff,
-  PhoneOff,
-  RotateCcw,
-  Settings2,
-  Volume2,
-} from "lucide-react";
-import { useEffect, useState } from "react";
-import { Button } from "@/components/ui/button";
-import s from "./interview.module.css";
-import { type Attempt, clock, type Devices, type PauseReason } from "./session";
+  type RemoteParticipant,
+  type Room,
+  RoomEvent,
+  Track,
+} from "livekit-client";
+import { useEffect, useRef, useState } from "react";
+import { StartAudioButton } from "@/components/agents-ui/start-audio-button";
+import { mergeTurns, readCaption } from "./captions";
+import { RoomView } from "./room-view";
+import {
+  type Attempt,
+  type Devices,
+  type PauseReason,
+  type Turn,
+  voiceOnlyKey,
+} from "./session";
 
 type Props = {
-  room: Room;
+  room?: Room;
   attempt: Attempt;
   devices: Devices;
   pause: (reason: PauseReason) => void;
-  send: (kind: string, value?: number) => Promise<Attempt>;
+  send: (kind: string, value?: number, speaker?: string) => Promise<Attempt>;
   end: (withdraw?: boolean) => Promise<void>;
+  busy: boolean;
+  resume: () => void;
 };
 export function Stage(props: Props) {
+  const { room, attempt, resume, end, busy } = props;
+  if (!room)
+    return (
+      <RoomView
+        attempt={attempt}
+        status="Paused"
+        controls={{
+          paused: true,
+          ready: false,
+          micEnabled: false,
+          busy,
+          onPause: resume,
+          onEnd: end,
+        }}
+      />
+    );
   return (
-    <RoomContext.Provider value={props.room}>
-      <RoomAudioRenderer />
-      <Console {...props} />
+    <RoomContext.Provider value={room}>
+      <Console {...props} room={room} />
     </RoomContext.Provider>
   );
 }
-function Console({ room, attempt, devices, pause, send, end }: Props) {
-  const { state, audioTrack } = useVoiceAssistant();
-  const remoteAudio = audioTrack?.publication.audioTrack;
-  const { quality } = useConnectionQualityIndicator({
-    participant: room.localParticipant,
-  });
-  const [muted, setMuted] = useState(false),
-    [show, setShow] = useState(true),
-    [blocked, setBlocked] = useState(!room.canPlaybackAudio);
-  const [remaining, setRemaining] = useState(attempt.duration * 60000);
-  const [error, setError] = useState("");
-  const turns = attempt.turns || [];
-  const question = turns.findLast(
-    (t) => t.speaker === "interviewer" && t.complete,
-  );
+
+function SelfPreview({ camera }: { camera: NonNullable<Devices["camera"]> }) {
+  const video = useRef<HTMLVideoElement>(null);
   useEffect(() => {
-    if (!attempt.deadline) return;
-    const limit =
-      performance.now() +
-      Date.parse(attempt.deadline) -
-      Date.parse(attempt.serverTime);
-    const tick = () => setRemaining(Math.max(0, limit - performance.now()));
-    tick();
-    const timer = setInterval(tick, 500);
-    return () => clearInterval(timer);
-  }, [attempt.deadline, attempt.serverTime]);
-  useEffect(() => {
-    const change = () => setBlocked(!room.canPlaybackAudio);
-    room.on(RoomEvent.AudioPlaybackStatusChanged, change);
+    const node = video.current;
+    if (!node) return;
+    camera.attach(node);
     return () => {
-      room.off(RoomEvent.AudioPlaybackStatusChanged, change);
+      camera.detach(node);
     };
-  }, [room]);
+  }, [camera]);
+  return <video ref={video} muted playsInline autoPlay />;
+}
+
+function useCaptions(room: Room, attempt: Attempt) {
+  const [draft, setDraft] = useState<Pick<Turn, "speaker" | "content">>();
+  const [incoming, setIncoming] = useState<Turn[]>([]);
+  const identity = attempt.workerIdentity;
+  useEffect(() => {
+    setDraft(undefined);
+    setIncoming([]);
+    const receive = (
+      payload: Uint8Array,
+      participant?: RemoteParticipant,
+      _kind?: unknown,
+      topic?: string,
+    ) => {
+      if (
+        !identity ||
+        participant?.identity !== identity ||
+        topic !== "chakra.caption"
+      )
+        return;
+      const message = readCaption(payload);
+      if (!message) return;
+      if ("turn" in message) {
+        setIncoming((rows) => mergeTurns(rows, [message.turn]).slice(-16));
+        setDraft((d) => (d?.speaker === message.turn.speaker ? undefined : d));
+      } else setDraft(message);
+    };
+    room.on(RoomEvent.DataReceived, receive);
+    return () => {
+      room.off(RoomEvent.DataReceived, receive);
+    };
+  }, [room, identity]);
+  // HTTP catches up even when reliable room data is interrupted.
+  const saved = attempt.turns;
+  const last = saved.at(-1);
+  const current =
+    last &&
+    draft?.speaker === last.speaker &&
+    last.content.startsWith(draft.content)
+      ? undefined
+      : draft;
+  return { turns: mergeTurns(saved, incoming), draft: current };
+}
+
+function Console({
+  room,
+  attempt,
+  devices,
+  pause,
+  send,
+  end,
+}: Props & { room: Room }) {
+  const { state } = useVoiceAssistant();
+  const { isMicrophoneEnabled } = useLocalParticipant();
+  const { canPlayAudio } = useAudioPlayback();
+  const { turns, draft } = useCaptions(room, attempt);
+  const [micPending, setMicPending] = useState(false);
+  const [voiceOnly, setVoiceOnly] = useState(false);
+  const [error, setError] = useState("");
+  const tracks = useTracks([Track.Source.Microphone, Track.Source.Camera], {
+    onlySubscribed: true,
+  });
+  const speaker = tracks.filter(
+    (t) => t.participant.identity === attempt.speakerIdentity,
+  );
+  const switching = voiceOnly && attempt.output !== "voice";
+  const audio =
+    !switching && attempt.output !== "pending"
+      ? speaker.find(
+          (t) => t.source === Track.Source.Microphone && !t.publication.isMuted,
+        )
+      : undefined;
+  const video =
+    attempt.avatarAllowed &&
+    !voiceOnly &&
+    attempt.output === "avatar" &&
+    speaker.find(
+      (t) => t.source === Track.Source.Camera && !t.publication.isMuted,
+    );
+  const remoteAudio = audio?.publication.audioTrack;
+  const muted = !isMicrophoneEnabled;
+  const blocked = !canPlayAudio;
+  const speakerId = audio?.participant.identity;
+  // A new route can start before the next HTTP poll. Acknowledge only the
+  // selected subscription, so the first words are audible after a switch.
+  useEffect(() => {
+    if (!attempt.waitingForAudio || blocked || !remoteAudio || !speakerId)
+      return;
+    let active = true;
+    let retry: number | undefined;
+    const listen = () =>
+      void send("listening", undefined, speakerId).catch(() => {
+        if (active) retry = window.setTimeout(listen, 1200);
+      });
+    listen();
+    return () => {
+      active = false;
+      clearTimeout(retry);
+    };
+  }, [attempt.waitingForAudio, blocked, remoteAudio, speakerId, send]);
   useEffect(() => {
     const track = remoteAudio;
     if (!track || blocked) return;
@@ -95,106 +199,89 @@ function Console({ room, attempt, devices, pause, send, end }: Props) {
       void ctx.close();
     };
   }, [remoteAudio, blocked, devices, muted, send]);
-  const latest = turns.at(-1)?.id;
-  useEffect(() => {
-    if (latest) {
-      const list = document.getElementById("chakra-transcript");
-      if (list) list.scrollTop = list.scrollHeight;
+
+  const ready = attempt.state === "running" && attempt.agentReady && !switching;
+  const status = switching
+    ? "Switching to voice"
+    : !ready
+      ? "Connecting"
+      : state === "speaking"
+        ? "Speaking"
+        : state === "thinking"
+          ? "Thinking"
+          : muted
+            ? "Mic muted"
+            : "Listening";
+  async function stopVideo() {
+    devices.voiceOnlyRequested = true;
+    if (devices.mic) devices.mic.mediaStreamTrack.enabled = false;
+    sessionStorage.setItem(voiceOnlyKey(attempt.id), "pending");
+    setVoiceOnly(true);
+    setError("");
+    try {
+      await send("voice_only");
+      sessionStorage.removeItem(voiceOnlyKey(attempt.id));
+    } catch {
+      // Cut capture if revocation cannot be confirmed. Never re-enable video here.
+      pause("disconnect");
     }
-  }, [latest]);
-  const ready = attempt.state === "running" && attempt.agentReady;
+  }
+  async function changeMic(enabled: boolean) {
+    const mic = devices.mic;
+    if (!mic || micPending || !ready) return;
+    setMicPending(true);
+    setError("");
+    try {
+      if (enabled) await mic.unmute();
+      else await mic.mute();
+    } catch {
+      setError("Could not change the microphone. Check devices in More.");
+    } finally {
+      setMicPending(false);
+    }
+  }
   return (
-    <section className={s.room}>
-      <div className={s.status}>
-        <span>
-          {ready ? quality : "Connecting"} ·{" "}
-          {attempt.recording === "none"
-            ? "Transcript only"
-            : attempt.capture === "active"
-              ? "● Recording"
-              : "Preparing recording"}
-        </span>
-        <b>{clock(remaining)}</b>
-      </div>
-      <section className={s.stage}>
-        <div className={s.orb} data-speaking={state === "speaking"} />
-        <p>Chakra AI · {ready ? state : "Connecting"}</p>
-        <h1>
-          {ready
-            ? (question?.content ?? "Your interview is starting")
-            : attempt.capture === "failed"
-              ? "Recording unavailable"
-              : "Setting up your private room…"}
-        </h1>
-        {blocked && (
-          <Button onClick={() => void room.startAudio()}>
-            <Volume2 />
-            Enable sound
-          </Button>
-        )}
-        {error && <p role="alert">{error}</p>}
-        <div className={s.controls}>
-          <Button
-            variant="outline"
-            aria-pressed={muted}
-            disabled={!ready && muted}
-            onClick={async () => {
-              if (muted) await devices.mic?.unmute();
-              else await devices.mic?.mute();
-              setMuted(!muted);
-            }}
-          >
-            {muted ? <MicOff /> : <Mic />}
-            {muted ? "Unmute" : "Mute"}
-          </Button>
-          <Button
-            disabled={!ready || !question}
-            variant="outline"
-            onClick={() =>
-              void send("repeat").catch(() =>
-                setError("Cannot repeat yet. Check your connection."),
-              )
-            }
-          >
-            <RotateCcw />
-            Repeat
-          </Button>
-          <Button variant="outline" onClick={() => pause("devices")}>
-            <Settings2 />
-            Devices
-          </Button>
-          <Button variant="destructive" onClick={() => void end()}>
-            <PhoneOff />
-            End interview
-          </Button>
-        </div>
-        <div>
-          <Button variant="ghost" onClick={() => setShow(!show)}>
-            {show ? "Hide" : "Show"} transcript
-          </Button>
-          <Button variant="ghost" onClick={() => void end(true)}>
-            Withdraw consent
-          </Button>
-        </div>
-      </section>
-      {show && (
-        <aside className={s.transcript}>
-          <h2>Live transcript</h2>
-          <div id="chakra-transcript" aria-live="polite" role="log">
-            {!turns.length && <p>Completed turns will appear here.</p>}
-            {turns.map((t) => (
-              <article key={t.id}>
-                <small>
-                  {t.speaker === "candidate" ? "You" : "Chakra AI"} ·{" "}
-                  {clock(t.start)}
-                  {!t.complete && " · Interrupted"}
-                </small>
-                <p>{t.content}</p>
-              </article>
-            ))}
-          </div>
-        </aside>
-      )}
-    </section>
+    <>
+      {audio && <AudioTrack trackRef={audio} />}
+      <RoomView
+        attempt={{ ...attempt, turns }}
+        draft={draft}
+        status={status}
+        alert={error}
+        video={video && <VideoTrack trackRef={video} muted />}
+        camera={devices.camera && <SelfPreview camera={devices.camera} />}
+        audio={
+          ready
+            ? state === "speaking"
+              ? remoteAudio
+              : !muted
+                ? devices.mic
+                : undefined
+            : undefined
+        }
+        soundButton={<StartAudioButton label="Enable sound" />}
+        controls={{
+          paused: false,
+          busy: false,
+          ready,
+          micEnabled: isMicrophoneEnabled && ready,
+          micPending,
+          onMicChange: changeMic,
+          onPause: () => pause("pause"),
+          onRepeat: turns.some((t) => t.speaker === "interviewer" && t.complete)
+            ? () => {
+                setError("");
+                void send("repeat").catch(() =>
+                  setError("Unable to repeat. Check your connection."),
+                );
+              }
+            : undefined,
+          onDevices: () => pause("devices"),
+          onVoiceOnly:
+            attempt.avatarAllowed && !voiceOnly ? stopVideo : undefined,
+          onEnd: end,
+        }}
+      />
+    </>
   );
 }

@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 from opentelemetry import metrics
 from psycopg.types.json import Jsonb
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 import processing
 import recordings
@@ -25,7 +25,7 @@ router = APIRouter()
 public = APIRouter(prefix="/public/attempts")
 internal = APIRouter(prefix="/internal/attempts/{session}")
 ACCESS = "chakra_attempt"
-POLICY = "voice-v1"
+POLICY = "voice-v2"
 meter = metrics.get_meter("chakra.voice")
 latency = meter.create_histogram("chakra.voice.latency", unit="ms")
 events = meter.create_counter("chakra.voice.events")
@@ -70,7 +70,7 @@ def accommodate(candidate: UUID, body: Waivers, owner: Owner):
 
 def registered(db, request):
     row = db.execute(
-        """SELECT c.id AS candidate,c.verified_at,reg.token,i.status,i.role,i.duration,
+        """SELECT c.id AS candidate,c.name,c.verified_at,reg.token,i.status,i.role,i.duration,
         i.mode,i.rubric,i.template,i.context,i.revision,i.id AS interview,
         COALESCE(w.camera,false) AS camera,COALESCE(w.fullscreen,false) AS fullscreen
         FROM registrations reg JOIN candidates c ON reg.candidate_id=c.id
@@ -87,7 +87,7 @@ def registered(db, request):
 
 def candidate(db, request, client=None):
     row = db.execute(
-        """SELECT a.*,i.status,c.verified_at,c.authorized_at,
+        """SELECT a.*,c.name,i.status,c.verified_at,c.authorized_at,
         CASE WHEN a.snapshot->>'mode'='general' THEN i.token ELSE c.token END AS current_token
         FROM attempt_sessions s JOIN attempts a ON s.session_id=a.id
         JOIN candidates c ON c.id=a.candidate_id JOIN interviews i ON c.interview_id=i.id
@@ -111,6 +111,10 @@ def valid(a):
     )
 
 
+def avatar_allowed(a):
+    return a["snapshot"].get("avatar", False) and not a["checkpoint"].get("voiceOnly")
+
+
 def state(db, a):
     rec = db.execute(
         """SELECT state FROM recording_segments WHERE session_id=%s ORDER BY created_at DESC LIMIT 1""",
@@ -118,7 +122,16 @@ def state(db, a):
     ).fetchone()
     return {
         "id": a["id"],
+        "interviewer": a["snapshot"]["interviewer"]
+        if a["snapshot"].get("policy") == POLICY
+        else "zahra",
+        "avatarAllowed": avatar_allowed(a),
+        "speakerIdentity": recordings.speaker(a),
+        "workerIdentity": a["worker_identity"],
+        "output": a["checkpoint"].get("output", "voice"),
+        "waitingForAudio": bool(a["ready"] and a["checkpoint"].get("waitingForAudio")),
         "role": a["snapshot"]["role"],
+        "mode": a["snapshot"]["mode"],
         "duration": a["snapshot"]["duration"],
         "waivers": a["snapshot"]["waivers"],
         "recording": a["recording"],
@@ -144,7 +157,9 @@ class Client(Model):
 
 
 class Start(Client):
-    policy: Literal["voice-v1"]
+    policy: Literal["voice-v1", "voice-v2"]
+    interviewer: Literal["mateo", "zahra"] = "mateo"
+    avatar: StrictBool = False
     transcript: Literal[True]
     rules: Literal[True]
     audio: bool
@@ -157,6 +172,9 @@ class Start(Client):
 @public.post("/start")
 def start(body: Start, request: Request, response: Response):
     origin(request)
+    require(
+        body.policy == POLICY or not body.avatar, "Review the video consent first.", 422
+    )
     with transaction() as db:
         reg = registered(db, request)
         require(
@@ -189,6 +207,9 @@ def start(body: Start, request: Request, response: Response):
             )
         }
         snapshot["waivers"] = {k: reg[k] for k in ("camera", "fullscreen")}
+        snapshot.update(
+            policy=body.policy, interviewer=body.interviewer, avatar=body.avatar
+        )
         a = db.execute(
             """INSERT INTO attempts(candidate_id,invitation,snapshot,client_id,recording)
         VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING *""",
@@ -197,7 +218,7 @@ def start(body: Start, request: Request, response: Response):
         if a:
             db.execute(
                 "INSERT INTO consent_events(session_id,policy,scopes) VALUES (%s,%s,%s)",
-                (a["id"], POLICY, Jsonb(body.model_dump(exclude={"client"}))),
+                (a["id"], body.policy, Jsonb(body.model_dump(exclude={"client"}))),
             )
             if mode != "none":
                 db.execute("INSERT INTO recordings(session_id) VALUES (%s)", (a["id"],))
@@ -210,7 +231,10 @@ def start(body: Start, request: Request, response: Response):
                 not a["ended_at"], "You have already completed this interview.", 409
             )
             require(
-                a["recording"] == mode,
+                a["recording"] == mode
+                and a["snapshot"].get("policy", "voice-v1") == body.policy
+                and a["snapshot"].get("interviewer", "mateo") == body.interviewer
+                and a["snapshot"].get("avatar", False) == body.avatar,
                 "Resume with your original consent settings.",
                 409,
             )
@@ -220,28 +244,60 @@ def start(body: Start, request: Request, response: Response):
                 "Interview active in another tab.",
                 409,
             )
-        token = secrets.token_urlsafe(32)
-        db.execute(
-            """INSERT INTO attempt_sessions VALUES (%s,%s,now()+interval '90 minutes')""",
-            (digest(token), a["id"]),
+        issue_access(db, a, response)
+        return state(db, a) | {"candidateName": reg["name"]}
+
+
+def issue_access(db, a, response):
+    token = secrets.token_urlsafe(32)
+    db.execute(
+        """INSERT INTO attempt_sessions VALUES (%s,%s,now()+interval '90 minutes')""",
+        (digest(token), a["id"]),
+    )
+    response.set_cookie(
+        ACCESS,
+        token,
+        httponly=True,
+        secure=os.environ["WEB_ORIGIN"].startswith("https"),
+        samesite="strict",
+        path="/api/v1/public",
+        max_age=5400,
+    )
+
+
+@public.post("/recover")
+def recover(body: Client, request: Request, response: Response):
+    """Reopen only the attempt matching the verified candidate and invitation."""
+    origin(request)
+    with transaction() as db:
+        reg = registered(db, request)
+        a = db.execute(
+            "SELECT * FROM attempts WHERE candidate_id=%s AND invitation=%s FOR UPDATE",
+            (reg["candidate"], reg["token"]),
+        ).fetchone()
+        if not a:
+            return {"attempt": None}
+        require(
+            a["client_id"] == body.client
+            or (now() - a["seen_at"]).total_seconds() > 16,
+            "Interview active in another tab.",
+            409,
         )
-        response.set_cookie(
-            ACCESS,
-            token,
-            httponly=True,
-            secure=os.environ["WEB_ORIGIN"].startswith("https"),
-            samesite="strict",
-            path="/api/v1/public",
-            max_age=5400,
-        )
-        return state(db, a)
+        issue_access(db, a, response)
+        return {
+            "attempt": state(db, a)
+            | {"turns": reports.turns(db, a["id"]), "candidateName": reg["name"]}
+        }
 
 
 @public.get("/current")
 def current(request: Request):
     with transaction() as db:
         a = candidate(db, request)
-        return state(db, a) | {"turns": reports.turns(db, a["id"])}
+        return state(db, a) | {
+            "turns": reports.turns(db, a["id"]),
+            "candidateName": a["name"],
+        }
 
 
 def live(a):
@@ -322,7 +378,7 @@ def pause(db, session):
 def finish(db, session, reason):
     a = db.execute(
         """UPDATE attempts SET state='finished',ready=false,ended_at=now(),reason=%s,
-        lease_until=NULL WHERE id=%s AND ended_at IS NULL RETURNING started_at""",
+        lease_until=NULL WHERE id=%s AND ended_at IS NULL RETURNING started_at,snapshot->>'policy' AS policy""",
         (reason, session),
     ).fetchone()
     if not a:
@@ -340,7 +396,7 @@ def finish(db, session, reason):
     if reason == "withdrawn":
         db.execute(
             "INSERT INTO consent_events(session_id,policy,scopes) VALUES (%s,%s,%s)",
-            (session, POLICY, Jsonb({"withdrawn": True})),
+            (session, a["policy"] or "voice-v1", Jsonb({"withdrawn": True})),
         )
     event(db, session, "end", reason)
     return True
@@ -350,6 +406,7 @@ class Signal(Client):
     id: UUID
     kind: Literal[
         "ready",
+        "listening",
         "pulse",
         "screen",
         "camera",
@@ -361,8 +418,12 @@ class Signal(Client):
         "playback",
         "face",
         "devices",
+        "pause",
+        "voice_only",
     ]
     value: int | None = Field(default=None, ge=0, le=60000)
+    waitForAudio: StrictBool = False
+    speaker: str | None = Field(default=None, max_length=180)
 
 
 @public.post("/events")
@@ -384,7 +445,31 @@ def signal(body: Signal, request: Request, tasks: BackgroundTasks):
                 body.value if body.kind == "playback" else None,
             ):
                 if body.kind == "ready":
-                    db.execute("UPDATE attempts SET ready=true WHERE id=%s", (sid,))
+                    db.execute(
+                        "UPDATE attempts SET ready=true,checkpoint=checkpoint || %s WHERE id=%s",
+                        (
+                            Jsonb(
+                                {
+                                    "waitForAudio": body.waitForAudio,
+                                    "waitingForAudio": body.waitForAudio,
+                                }
+                            ),
+                            sid,
+                        ),
+                    )
+                elif body.kind == "listening":
+                    require(
+                        a["ready"]
+                        and body.speaker
+                        and body.speaker == recordings.speaker(a)
+                        and a["checkpoint"].get("output") != "pending",
+                        "The audio route has changed.",
+                        409,
+                    )
+                    db.execute(
+                        """UPDATE attempts SET checkpoint=checkpoint || '{"waitingForAudio":false}'::jsonb WHERE id=%s""",
+                        (sid,),
+                    )
                 elif body.kind in (
                     "screen",
                     "camera",
@@ -393,8 +478,21 @@ def signal(body: Signal, request: Request, tasks: BackgroundTasks):
                     "disconnect",
                     "face",
                     "devices",
+                    "pause",
                 ):
                     pause(db, sid)
+                    tasks.add_task(recordings.reconcile, sid)
+                elif body.kind == "voice_only" and avatar_allowed(a):
+                    db.execute(
+                        "INSERT INTO consent_events(session_id,policy,scopes) VALUES (%s,%s,%s)",
+                        (sid, POLICY, Jsonb({"avatar": False})),
+                    )
+                    db.execute(
+                        """UPDATE attempts SET checkpoint=checkpoint || '{"voiceOnly":true}'::jsonb,
+                            state='paused' WHERE id=%s""",
+                        (sid,),
+                    )
+                    recordings.stop(db, sid)
                     tasks.add_task(recordings.reconcile, sid)
                 elif body.kind == "repeat":
                     db.execute(
@@ -443,7 +541,7 @@ def worker(db, session, request, *, claim=False, finishing=False):
         )
     )
     a = db.execute(
-        """SELECT a.*,i.status,c.verified_at,c.authorized_at,
+        """SELECT a.*,i.status,c.verified_at,c.authorized_at,c.name,
         CASE WHEN a.snapshot->>'mode'='general' THEN i.token ELSE c.token END AS current_token
         FROM attempts a JOIN candidates c ON c.id=a.candidate_id
         JOIN interviews i ON c.interview_id=i.id WHERE a.id=%s FOR UPDATE OF a""",
@@ -471,37 +569,47 @@ def claim(session: UUID, body: Claim, request: Request):
     require(body.room == rooms.room_name(session))
     with transaction() as db:
         a = worker(db, session, request, claim=True)
+        name = a["name"]
         require(
             not a["lease_until"] or a["lease_until"] < now(),
             "Worker already active.",
             409,
         )
         lease = uuid4()
-        if (
-            a["worker_identity"]
-            and a["worker_identity"] != body.identity
-            and a["recording"] != "none"
-        ):
+        if a["worker_identity"]:
             # A recording mixes two specific LiveKit identities. Rotate the
             # segment before allowing the new interviewer to speak.
-            recordings.stop(db, session)
+            if a["recording"] != "none":
+                recordings.stop(db, session)
             db.execute("UPDATE attempts SET state='paused' WHERE id=%s", (session,))
-        db.execute(
+        route = {
+            "waitingForAudio": a["checkpoint"].get("waitForAudio", False),
+            "output": "pending" if a["snapshot"].get("policy") == POLICY else "voice",
+            "avatarIdentity": "avatar-" + str(uuid4()),
+        }
+        a = db.execute(
             """UPDATE attempts SET lease=%s,lease_until=now()+interval '15 seconds',
-          worker_identity=%s,dispatch_until=NULL WHERE id=%s""",
-            (lease, body.identity, session),
-        )
+          worker_identity=%s,dispatch_until=NULL, checkpoint=checkpoint || %s WHERE id=%s RETURNING *""",
+            (lease, body.identity, Jsonb(route), session),
+        ).fetchone()
         return state(db, a) | {
             "lease": lease,
             "setup": a["snapshot"],
             "checkpoint": a["checkpoint"],
             "participant": rooms.identity(session),
+            "candidateName": name,
             "turns": reports.turns(db, session)[-16:],
         }
 
 
+class Output(Model):
+    output: Literal["pending", "voice", "avatar"] | None = None
+
+
 @internal.post("/heartbeat")
-def heartbeat(session: UUID, request: Request, tasks: BackgroundTasks):
+def heartbeat(
+    session: UUID, request: Request, tasks: BackgroundTasks, body: Output | None = None
+):
     with transaction() as db:
         a = worker(db, session, request, finishing=True)
         if not live(a) or (
@@ -514,11 +622,34 @@ def heartbeat(session: UUID, request: Request, tasks: BackgroundTasks):
             "UPDATE attempts SET lease_until=now()+interval '15 seconds' WHERE id=%s",
             (session,),
         )
+        # Lease renewal is independent of avatar startup and recorder readiness.
+        previous = a["checkpoint"].get("output", "voice")
+        selected = body.output if body and body.output else previous
+        if selected == "avatar" and not avatar_allowed(a):
+            selected = "pending"
+        if previous != selected:
+            if previous != "pending":
+                recordings.stop(db, session)
+                tasks.add_task(recordings.reconcile, session)
+            route = {
+                "output": selected,
+                "waitingForAudio": a["checkpoint"].get("waitForAudio", False),
+            }
+            if selected == "voice":
+                route["voiceOnly"] = True
+            a = db.execute(
+                """UPDATE attempts SET checkpoint=checkpoint || %s,
+                      state=CASE WHEN state='running' THEN 'paused' ELSE state END
+                      WHERE id=%s RETURNING *""",
+                (Jsonb(route), session),
+            ).fetchone()
         if a["ready"] and (now() - a["seen_at"]).total_seconds() > 16:
             pause(db, session)
             tasks.add_task(recordings.reconcile, session)
         elif (
             a["ready"]
+            and selected != "pending"
+            and not a["checkpoint"].get("waitingForAudio")
             and a["state"] != "running"
             and (a["recording"] == "none" or recordings.active(db, session, tasks))
         ):
@@ -554,6 +685,9 @@ class Turn(Model):
     complete: bool
     topic: int = Field(ge=0, le=15000)
     probes: int = Field(ge=0, le=10)
+    language: Literal["en-IN", "hi-IN"] = "en-IN"
+    preference: Literal["auto", "en-IN", "hi-IN"] = "auto"
+    control: bool = False
     metrics: dict[
         Literal["endpoint", "stt", "llm", "tts", "interrupted", "false_interruption"],
         int,
@@ -604,11 +738,18 @@ def turn(session: UUID, body: Turn, request: Request):
             )
             return {"saved": False}
         require(a["state"] == "running", "Interview paused.", 409)
-        checkpoint = {"topic": body.topic, "probes": body.probes}
+        checkpoint = {
+            "topic": body.topic,
+            "probes": body.probes,
+            "language": body.language,
+            "preference": body.preference,
+        }
         if body.speaker == "interviewer" and body.complete:
             checkpoint.update(question=body.content, answered=False)
-        if body.speaker == "candidate" and body.complete:
+        if body.speaker == "candidate" and body.complete and not body.control:
             checkpoint["answered"] = True
+        if body.speaker == "candidate" and body.control:
+            event(db, session, body.id + ":control", "control")
         db.execute(
             "UPDATE attempts SET checkpoint=checkpoint || %s WHERE id=%s",
             (Jsonb(checkpoint), session),

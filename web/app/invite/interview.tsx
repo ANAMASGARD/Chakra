@@ -8,23 +8,29 @@ import {
   Mic,
   ShieldCheck,
 } from "lucide-react";
+import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ShineButton } from "@/components/shine";
 import { Button } from "@/components/ui/button";
+import type { Framing } from "./framing";
 import s from "./interview.module.css";
 import type { Invite } from "./page";
+import { displayActive } from "./screen";
+import { ScreenCheck } from "./screen-check";
 import {
   type Attempt,
   action,
   Devices,
+  type Interviewer,
   type Mode,
   type PauseReason,
-  share,
+  voiceOnlyKey,
   type Waivers,
 } from "./session";
 import { Stage } from "./stage";
 
 const reasons: Record<PauseReason, string> = {
+  pause: "Check your devices to resume the interview.",
   screen: "Screen sharing stopped. Share your entire screen again to resume.",
   camera: "Camera disconnected. Reconnect it and check your framing.",
   face: "We lost sight of a single face. Check the lighting and your position.",
@@ -43,19 +49,45 @@ function tabId() {
 export default function Interview({
   invite,
   resume,
+  onRecover,
 }: {
   invite: Invite;
   resume?: Attempt;
+  onRecover: (attempt: Attempt) => void;
 }) {
   const [devices] = useState(() => new Devices());
   const [client] = useState(tabId);
   const [attempt, setAttempt] = useState(resume);
+  const endKey = `chakra-end-${attempt?.id}`;
   const [phase, setPhase] = useState<
-    "consent" | "devices" | "ready" | "live" | "done" | "declined"
-  >(resume?.state === "finished" ? "done" : resume ? "devices" : "consent");
+    | "consent"
+    | "devices"
+    | "ready"
+    | "live"
+    | "paused"
+    | "ending"
+    | "done"
+    | "declined"
+  >(() =>
+    resume?.state === "finished"
+      ? "done"
+      : resume
+        ? sessionStorage.getItem(endKey)
+          ? "ending"
+          : "devices"
+        : "consent",
+  );
   const [waivers, setWaivers] = useState<Waivers | undefined>(resume?.waivers);
   const [mode, setMode] = useState<Mode>(resume?.recording ?? "none");
+  const [screen, setScreen] = useState<"select" | "preview" | "confirmed">(
+    "select",
+  );
+  const screenSetup =
+    mode === "screen" && (phase === "devices" || phase === "ready");
+  const needsScreen = screenSetup && screen !== "confirmed";
   const [transcript, setTranscript] = useState(false);
+  const [interviewer, setInterviewer] = useState<Interviewer>("mateo");
+  const [avatar, setAvatar] = useState(false);
   const [rules, setRules] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -69,29 +101,58 @@ export default function Interview({
   const guard = useRef(false);
   const starting = useRef(false);
   const send = useCallback(
-    (kind: string, value?: number) =>
-      action("events", { id: crypto.randomUUID(), client, kind, value }),
+    (kind: string, value?: number, speaker?: string) =>
+      action("events", {
+        id: crypto.randomUUID(),
+        client,
+        kind,
+        value,
+        speaker,
+      }),
     [client],
   );
   const pause = useCallback(
     (reason: PauseReason) => {
       if (guard.current) return;
       guard.current = true;
+      const joined = Boolean(devices.room);
       devices.close();
+      setScreen("select");
       setMessage(`${reasons[reason]} The timer continues.`);
-      setPhase("devices");
-      setBusy(false);
-      void send(reason).catch(() =>
-        setError("Reconnect to confirm the pause."),
-      );
+      setPhase(reason === "pause" ? "paused" : "devices");
+      if (!joined) return;
+      setBusy(true);
+      void send(reason)
+        .then((data) => {
+          if (data.state === "finished") setPhase("done");
+          else setAttempt((a) => a && { ...a, ...data });
+        })
+        .catch(() => {
+          setError("Reconnect to confirm the pause.");
+          setPhase("devices");
+        })
+        .finally(() => setBusy(false));
     },
     [devices, send],
   );
+  function lostScreen() {
+    if (devices.room || starting.current) return pause("screen");
+    devices.closeDisplay();
+    setScreen("select");
+    setError("Screen sharing stopped. Share your display again to continue.");
+  }
   useEffect(() => {
     if (resume) return;
     let alive = true;
-    action<Waivers>(`setup?retry=${refresh}`)
-      .then((v) => {
+    action<{ attempt: Attempt | null }>("recover", { client })
+      .then(async (result) => {
+        if (!alive) return;
+        if (result.attempt) {
+          history.replaceState(null, "", location.pathname);
+          onRecover(result.attempt);
+          return;
+        }
+        const v = await action<Waivers>(`setup?retry=${refresh}`);
         if (alive) {
           setWaivers(v);
           setError("");
@@ -101,10 +162,11 @@ export default function Interview({
     return () => {
       alive = false;
     };
-  }, [resume, refresh]);
+  }, [resume, refresh, client, onRecover]);
   useEffect(() => {
     const leave = () => {
       devices.close();
+      setScreen("select");
     };
     const change = () => setFullscreen(Boolean(document.fullscreenElement));
     change();
@@ -122,12 +184,13 @@ export default function Interview({
       disposed = false,
       fetching = false;
     let failure = 0;
+    let missingDisplay = 0;
     const poll = async () => {
       if (fetching) return;
       fetching = true;
       try {
         const state = await send("pulse");
-        if (disposed) return;
+        if (disposed || guard.current) return;
         if (state.state === "finished") {
           devices.close();
           setPhase("done");
@@ -141,11 +204,14 @@ export default function Interview({
           return;
         }
         const data = await action("current");
-        if (!disposed) {
+        if (!disposed && !guard.current) {
           const mic = devices.mic;
           if (mic && !mic.isMuted)
             mic.mediaStreamTrack.enabled =
-              data.state === "running" && data.agentReady;
+              data.state === "running" &&
+              data.agentReady &&
+              (!devices.voiceOnlyRequested ||
+                (data.output === "voice" && !data.avatarAllowed));
           setAttempt(data);
         }
         failure = 0;
@@ -159,17 +225,16 @@ export default function Interview({
       if (document.hidden) return pause("hidden");
       if (!waivers?.fullscreen && !document.fullscreenElement)
         return pause("fullscreen");
+      if (mode === "screen" && !displayActive(devices.display)) {
+        if (++missingDisplay >= 5) return pause("screen");
+      } else missingDisplay = 0;
       if (devices.mic?.mediaStreamTrack.readyState !== "live")
         return pause("devices");
       if (!waivers?.camera) {
         if (devices.camera?.mediaStreamTrack.readyState !== "live")
           return pause("camera");
-        try {
-          if (devices.face()) lost = 0;
-          else if (++lost >= 10) pause("face");
-        } catch {
-          pause("face");
-        }
+        if (devices.face()) lost = 0;
+        else if (++lost >= 10) pause("face");
       }
     }, 400);
     void poll();
@@ -184,7 +249,21 @@ export default function Interview({
       clearInterval(timer);
       document.removeEventListener("visibilitychange", visibility);
     };
-  }, [phase, devices, pause, send, waivers]);
+  }, [phase, devices, pause, send, waivers, mode]);
+  const away = phase !== "done" && phase !== "live" && phase !== "ending";
+  useEffect(() => {
+    if (!attempt?.deadline || !away) return;
+    const ms = Date.parse(attempt.deadline) - Date.parse(attempt.serverTime);
+    const timer = setTimeout(
+      () => {
+        devices.close();
+        setPhase("done");
+        void send("pulse").catch(() => {});
+      },
+      Math.max(0, ms),
+    );
+    return () => clearTimeout(timer);
+  }, [attempt?.deadline, attempt?.serverTime, away, devices, send]);
   async function end(withdraw = false) {
     if (
       !window.confirm(
@@ -194,12 +273,21 @@ export default function Interview({
       )
     )
       return;
+    sessionStorage.setItem(endKey, withdraw ? "withdraw" : "end");
+    await finish();
+  }
+  async function finish() {
     guard.current = true;
     devices.close();
-    setPhase("devices");
+    setPhase("ending");
+    setError("");
     setBusy(true);
     try {
-      await action("end", { client, withdraw });
+      await action("end", {
+        client,
+        withdraw: sessionStorage.getItem(endKey) === "withdraw",
+      });
+      sessionStorage.removeItem(endKey);
       if (document.fullscreenElement)
         await document.exitFullscreen().catch(() => {});
       setPhase("done");
@@ -211,21 +299,35 @@ export default function Interview({
   }
   async function start() {
     if (!waivers || starting.current) return;
+    if (mode === "screen" && !displayActive(devices.display)) {
+      if (devices.display?.readyState === "live") setScreen("preview");
+      else lostScreen();
+      return;
+    }
+    if (!waivers.fullscreen && !document.fullscreenElement) {
+      setFullscreen(false);
+      return;
+    }
+    if (
+      devices.mic?.mediaStreamTrack.readyState !== "live" ||
+      (!waivers.camera && !devices.face())
+    ) {
+      devices.closeInputs();
+      setPhase("devices");
+      setError("Check your microphone and camera again.");
+      return;
+    }
     starting.current = true;
     setBusy(true);
     setError("");
     guard.current = false;
     try {
-      if (mode === "screen")
-        devices.display = await share(devices.camera, () => pause("screen"));
-      if (!waivers.fullscreen && !document.fullscreenElement)
-        throw Error("Enter fullscreen again after the sharing prompt.");
-      if (!devices.mic || (!waivers.camera && !devices.face()))
-        throw Error("Check your microphone and camera again.");
       if (!attempt) {
         const a = await action("start", {
           client,
-          policy: "voice-v1",
+          policy: "voice-v2",
+          interviewer,
+          avatar,
           transcript,
           rules,
           audio: mode !== "none",
@@ -236,6 +338,11 @@ export default function Interview({
         });
         setAttempt({ ...a, turns: [] });
       }
+      if (attempt && sessionStorage.getItem(voiceOnlyKey(attempt.id))) {
+        await send("voice_only");
+        sessionStorage.removeItem(voiceOnlyKey(attempt.id));
+      }
+      if (guard.current) return;
       const room = await devices.connect(client, pause);
       if (room && !guard.current) {
         setAttempt((current) =>
@@ -248,7 +355,9 @@ export default function Interview({
         if (attempt) void send("reconnect").catch(() => {});
       }
     } catch (e) {
+      if (guard.current) return;
       devices.close();
+      setScreen("select");
       setPhase("devices");
       setError(
         (e as Error).message || "Could not join. Check permissions and retry.",
@@ -259,7 +368,31 @@ export default function Interview({
     }
   }
   const done = phase === "done" || phase === "declined";
-  const live = phase === "live" && devices.room && attempt;
+  const steps =
+    mode === "screen"
+      ? ["Consent", "Screen", "Devices", "Start"]
+      : ["Consent", "Devices", "Start"];
+  const current = needsScreen
+    ? "Screen"
+    : phase === "consent"
+      ? "Consent"
+      : phase === "devices"
+        ? "Devices"
+        : "Start";
+  if (attempt && (phase === "paused" || (phase === "live" && devices.room))) {
+    return (
+      <Stage
+        room={devices.room}
+        attempt={attempt}
+        devices={devices}
+        pause={pause}
+        send={send}
+        end={end}
+        busy={busy}
+        resume={() => setPhase("devices")}
+      />
+    );
+  }
   return (
     <main data-recruiter="" className={s.shell}>
       <header className={s.header}>
@@ -268,215 +401,307 @@ export default function Interview({
           {invite.role} · {invite.duration} min
         </span>
       </header>
-      {live && devices.room && attempt ? (
-        <Stage
-          room={devices.room}
-          attempt={attempt}
-          devices={devices}
-          pause={pause}
-          send={send}
-          end={end}
-        />
-      ) : (
-        <section className={s.setup}>
-          {!done && (
-            <ol className={s.steps}>
-              {["Consent", "Devices", "Start"].map((v, i) => (
-                <li
-                  key={v}
-                  data-active={
-                    i <= ["consent", "devices", "ready"].indexOf(phase)
-                  }
-                >
-                  {i + 1} · {v}
-                </li>
-              ))}
-            </ol>
-          )}
-          {error && !done && (
-            <p className={s.alert} role="alert">
-              {error}
+      <section className={s.setup}>
+        {!done && phase !== "ending" && (
+          <ol className={s.steps}>
+            {steps.map((v, i) => (
+              <li
+                key={v}
+                aria-current={v === current ? "step" : undefined}
+                data-active={i <= steps.indexOf(current)}
+              >
+                {i + 1} · {v}
+              </li>
+            ))}
+          </ol>
+        )}
+        {error && !done && (
+          <p className={s.alert} role="alert">
+            {error}
+          </p>
+        )}
+        {message && !done && phase !== "ending" && (
+          <output className={s.notice}>{message}</output>
+        )}
+        {phase === "ending" && (
+          <>
+            <h1>
+              {sessionStorage.getItem(endKey) === "withdraw"
+                ? "Withdrawing consent"
+                : "Ending interview"}
+            </h1>
+            <p>
+              Your devices are off.{" "}
+              {busy
+                ? "Waiting for confirmation…"
+                : "Reconnect and retry to confirm your request."}
             </p>
-          )}
-          {message && !done && <output className={s.notice}>{message}</output>}
-          {phase === "consent" && (
-            <>
-              <h1>Meet your AI interviewer</h1>
-              <p>
-                Chakra will ask technical questions about {invite.role}. You
-                have {invite.duration} minutes once you and the interviewer are
-                ready.
-              </p>
-              <p>
-                LiveKit carries your call. Gnani converts speech to text and
-                back. OpenAI helps ask questions and assess answers. Your
-                recruiter reviews the evidence and makes the decision.
-              </p>
-              <fieldset>
-                <legend>What can your recruiter review?</legend>
+            {!busy && (
+              <ShineButton onClick={() => void finish()}>
+                Retry request
+              </ShineButton>
+            )}
+          </>
+        )}
+        {screenSetup && (
+          <ScreenCheck
+            track={devices.display}
+            confirmed={screen === "confirmed"}
+            busy={busy}
+            select={(track) => {
+              devices.closeDisplay();
+              devices.display = track;
+              if (track) track.onended = lostScreen;
+              setError("");
+              setScreen(track ? "preview" : "select");
+            }}
+            confirm={(ok) => setScreen(ok ? "confirmed" : "preview")}
+            back={
+              attempt
+                ? undefined
+                : () => {
+                    devices.close();
+                    setScreen("select");
+                    setTranscript(false);
+                    setRules(false);
+                    setError("");
+                    setPhase("consent");
+                  }
+            }
+          />
+        )}
+        {phase === "consent" && (
+          <>
+            <h1>Meet your AI interviewer</h1>
+            <p>
+              Chakra will ask technical questions about {invite.role}. You have{" "}
+              {invite.duration} minutes once you and the interviewer are ready.
+              Speak in English or Hindi and switch at any time.
+            </p>
+            <fieldset>
+              <legend>Choose your interviewer</legend>
+              <div className={s.profiles}>
                 {(
                   [
-                    ["none", "Transcript only", "No audio or video is saved."],
-                    [
-                      "audio",
-                      "Transcript and audio",
-                      "Save both voices for replay.",
-                    ],
-                    [
-                      "screen",
-                      waivers?.camera
-                        ? "Screen and both voices"
-                        : "Screen, webcam and both voices",
-                      waivers?.camera
-                        ? "Record your entire shared display."
-                        : "Record your entire display with a webcam inset.",
-                    ],
+                    ["mateo", "Mateo", "Avinash"],
+                    ["zahra", "Zahra", "Shivani"],
                   ] as const
-                ).map(([value, title, sub]) => (
-                  <label key={value} className={s.choice}>
+                ).map(([id, name, voice]) => (
+                  <label key={id}>
                     <input
                       type="radio"
-                      name="mode"
-                      checked={mode === value}
-                      onChange={() => {
-                        setMode(value);
-                        setTranscript(false);
-                      }}
+                      name="interviewer"
+                      checked={interviewer === id}
+                      onChange={() => setInterviewer(id)}
+                    />
+                    <Image
+                      src={`/interviewers/${id}.jpg`}
+                      alt=""
+                      width={72}
+                      height={72}
                     />
                     <span>
-                      <b>{title}</b>
-                      <small>{sub}</small>
+                      <strong>{name}</strong>
+                      <small>{voice} voice</small>
                     </span>
                   </label>
                 ))}
-              </fieldset>
-              <small>
-                Recordings expire 30 days after the interview. Transcripts and
-                reports expire 30 days after archive. You can withdraw during
-                the call to stop capture. Previously saved evidence follows
-                these retention periods.
-              </small>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={transcript}
-                  onChange={(e) => setTranscript(e.target.checked)}
-                />{" "}
-                I agree to AI interviewing, transcription and the recording
-                option selected above.
-              </label>
-              <div className={s.actions}>
-                <Button variant="ghost" onClick={() => setPhase("declined")}>
-                  Decline
-                </Button>
-                {!waivers && error ? (
-                  <Button onClick={() => setRefresh(refresh + 1)}>Retry</Button>
-                ) : (
-                  <ShineButton
-                    disabled={!transcript || !waivers}
-                    onClick={() => {
-                      history.replaceState(null, "", location.pathname);
-                      setPhase("devices");
-                    }}
-                  >
-                    Check devices <ArrowRight />
-                  </ShineButton>
-                )}
               </div>
-            </>
-          )}
-          {phase === "devices" && waivers && (
+            </fieldset>
+            <label className={s.choice}>
+              <input
+                type="checkbox"
+                checked={avatar}
+                onChange={(e) => setAvatar(e.target.checked)}
+              />
+              <span>
+                <b>Show a video avatar</b>
+                <small>
+                  I agree to let Simli animate Chakra AI using its spoken
+                  questions
+                  {invite.mode === "personalized"
+                    ? ", which may mention my projects and experience"
+                    : ""}
+                  . Leave this off to use the voice orb.
+                </small>
+              </span>
+            </label>
+            <p>
+              LiveKit carries your call. Gnani converts speech to text and back.
+              OpenAI helps ask questions and assess answers. Your recruiter
+              reviews the evidence and makes the decision.
+            </p>
+            <fieldset>
+              <legend>What can your recruiter review?</legend>
+              {(
+                [
+                  ["none", "Transcript only", "No audio or video is saved."],
+                  [
+                    "audio",
+                    "Transcript and audio",
+                    "Save both voices for replay.",
+                  ],
+                  [
+                    "screen",
+                    waivers?.camera
+                      ? "Screen and both voices"
+                      : "Screen, webcam and both voices",
+                    waivers?.camera
+                      ? "Record your entire shared display."
+                      : "Record your entire display with a webcam inset.",
+                  ],
+                ] as const
+              ).map(([value, title, sub]) => (
+                <label key={value} className={s.choice}>
+                  <input
+                    type="radio"
+                    name="mode"
+                    checked={mode === value}
+                    onChange={() => {
+                      setMode(value);
+                      setTranscript(false);
+                    }}
+                  />
+                  <span>
+                    <b>{title}</b>
+                    <small>{sub}</small>
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+            <small>
+              Recordings expire 30 days after the interview. Transcripts and
+              reports expire 30 days after archive. You can withdraw during the
+              call to stop capture. Previously saved evidence follows these
+              retention periods.
+            </small>
+            <label>
+              <input
+                type="checkbox"
+                checked={transcript}
+                onChange={(e) => setTranscript(e.target.checked)}
+              />{" "}
+              I agree to AI interviewing, transcription and the recording option
+              selected above.
+            </label>
+            <div className={s.actions}>
+              <Button variant="ghost" onClick={() => setPhase("declined")}>
+                Decline
+              </Button>
+              {!waivers && error ? (
+                <Button onClick={() => setRefresh(refresh + 1)}>Retry</Button>
+              ) : (
+                <ShineButton
+                  disabled={!transcript || !waivers}
+                  onClick={() => {
+                    history.replaceState(null, "", location.pathname);
+                    setPhase("devices");
+                  }}
+                >
+                  {mode === "screen"
+                    ? "Continue to screen sharing"
+                    : "Check devices"}{" "}
+                  <ArrowRight />
+                </ShineButton>
+              )}
+            </div>
+          </>
+        )}
+        {phase === "devices" && waivers && (
+          <div hidden={needsScreen} className={s.deviceCheck}>
             <DeviceCheck
               devices={devices}
               waivers={waivers}
-              fullscreen={fullscreen}
+              needsFullscreen={
+                mode !== "screen" && !waivers.fullscreen && !fullscreen
+              }
               next={() => {
                 setError("");
                 setPhase("ready");
               }}
             />
-          )}
-          {phase === "ready" && (
-            <>
-              <ShieldCheck />
-              <h1>{attempt ? "Ready to resume?" : "Before you start"}</h1>
-              <p>
-                Work independently. Stay in this tab and use only resources the
-                interviewer allows. Speak naturally, interrupt or ask to repeat
-                at any time.
-              </p>
-              <p>
-                Leaving the tab or losing a required device pauses the
-                conversation. The clock continues. Device and visibility events
-                are shown to your recruiter separately from scores.
-              </p>
-              <p>
-                {mode === "screen"
-                  ? "Close sensitive windows and notifications. Choose Entire Screen when prompted. Sharing stops if you pause."
-                  : mode === "audio"
-                    ? "Both voices will be recorded."
-                    : "Only a transcript will be saved."}
-              </p>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={rules}
-                  onChange={(e) => setRules(e.target.checked)}
-                />{" "}
-                I understand the interview rules.
-              </label>
-              {!waivers?.fullscreen && !fullscreen && (
-                <FullScreen setError={setError} />
-              )}
-              <div className={s.actions}>
-                <Button
-                  variant="ghost"
-                  disabled={busy}
-                  onClick={() => {
-                    devices.close();
-                    setPhase("devices");
-                  }}
-                >
-                  Back
-                </Button>
-                <ShineButton
-                  disabled={
-                    busy || !rules || (!waivers?.fullscreen && !fullscreen)
-                  }
-                  onClick={() => void start()}
-                >
-                  {busy
-                    ? "Connecting…"
-                    : attempt
-                      ? "Resume interview"
-                      : "Start interview"}
-                  <ArrowRight />
-                </ShineButton>
-              </div>
-            </>
-          )}
-          {!done && attempt && (
-            <Button variant="ghost" disabled={busy} onClick={() => void end()}>
-              End interview
-            </Button>
-          )}
-          {done && (
-            <>
-              <CheckCircle2 />
-              <h1>
-                {phase === "done"
-                  ? "Interview ended"
-                  : "You’ve declined the interview"}
-              </h1>
-              <p>
-                {phase === "done"
-                  ? "Your session is closed. You can close this tab."
-                  : "Your devices stayed off. You can contact the recruiter to discuss alternatives."}
-              </p>
-            </>
-          )}
-        </section>
-      )}
+          </div>
+        )}
+        {phase === "ready" && !needsScreen && (
+          <>
+            <ShieldCheck />
+            <h1>{attempt ? "Ready to resume?" : "Before you start"}</h1>
+            <p>
+              Work independently. Stay in this tab and use only resources the
+              interviewer allows. Speak naturally, interrupt or ask to repeat at
+              any time.
+            </p>
+            <p>
+              Leaving the tab or losing a required device pauses the
+              conversation. The clock continues. Device and visibility events
+              are shown to your recruiter separately from scores.
+            </p>
+            <p>
+              {mode === "screen"
+                ? "Your entire display is shared. Recording starts when you join. Pausing stops screen sharing."
+                : mode === "audio"
+                  ? "Both voices will be recorded."
+                  : "Only a transcript will be saved."}
+            </p>
+            <label>
+              <input
+                type="checkbox"
+                checked={rules}
+                onChange={(e) => setRules(e.target.checked)}
+              />{" "}
+              I understand the interview rules.
+            </label>
+            {!waivers?.fullscreen && !fullscreen && (
+              <FullScreen setError={setError} />
+            )}
+            <div className={s.actions}>
+              <Button
+                variant="ghost"
+                disabled={busy}
+                onClick={() => {
+                  devices.closeInputs();
+                  setPhase("devices");
+                }}
+              >
+                Back
+              </Button>
+              <ShineButton
+                disabled={
+                  busy || !rules || (!waivers?.fullscreen && !fullscreen)
+                }
+                onClick={() => void start()}
+              >
+                {busy
+                  ? "Connecting…"
+                  : attempt
+                    ? "Resume interview"
+                    : "Start interview"}
+                <ArrowRight />
+              </ShineButton>
+            </div>
+          </>
+        )}
+        {!done && phase !== "ending" && attempt && (
+          <Button variant="ghost" disabled={busy} onClick={() => void end()}>
+            End interview
+          </Button>
+        )}
+        {done && (
+          <>
+            <CheckCircle2 />
+            <h1>
+              {phase === "done"
+                ? "Interview ended"
+                : "You’ve declined the interview"}
+            </h1>
+            <p>
+              {phase === "done"
+                ? "Your session is closed. You can close this tab."
+                : "Your devices stayed off. You can contact the recruiter to discuss alternatives."}
+            </p>
+          </>
+        )}
+      </section>
     </main>
   );
 }
@@ -504,12 +729,12 @@ function FullScreen({ setError }: { setError: (v: string) => void }) {
 function DeviceCheck({
   devices,
   waivers,
-  fullscreen,
+  needsFullscreen,
   next,
 }: {
   devices: Devices;
   waivers: Waivers;
-  fullscreen: boolean;
+  needsFullscreen: boolean;
   next: () => void;
 }) {
   const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
@@ -517,50 +742,84 @@ function DeviceCheck({
     [camera, setCamera] = useState("");
   const [enabled, setEnabled] = useState(false),
     [loading, setLoading] = useState(false);
-  const [level, setLevel] = useState(0),
-    [sound, setSound] = useState(false),
-    [face, setFace] = useState(false);
+  const [level, setLevel] = useState(0);
+  const [sound, setSound] = useState(false);
+  const [framing, setFraming] = useState<Framing>("waiting");
+  const [confirmed, setConfirmed] = useState(false);
+  const cameraReady =
+    waivers.camera ||
+    framing === "ready" ||
+    (framing === "manual" && confirmed);
   const [heard, setHeard] = useState(false),
     [error, setError] = useState("");
   const video = useRef<HTMLVideoElement>(null);
+  const remaining = [
+    needsFullscreen && "enter fullscreen",
+    !cameraReady &&
+      (framing === "manual"
+        ? "confirm the camera preview"
+        : "check your framing"),
+    !sound && "say a few words",
+    !heard && "confirm you heard the test sound",
+  ].filter(Boolean);
   async function connect(audioId = mic, videoId = camera) {
+    if (loading) return;
     setLoading(true);
     setError("");
     setSound(false);
-    setFace(false);
+    setFraming("waiting");
+    setConfirmed(false);
     setEnabled(false);
     try {
       await devices.open(!waivers.camera, videoId, audioId);
-      setInputs(await navigator.mediaDevices.enumerateDevices());
+      if (!devices.mic) return;
       setEnabled(true);
-    } catch {
-      devices.close();
-      setError(
-        "Check device permissions in your browser, close other camera apps and try again. If checks are unavailable, ask your recruiter for an exception.",
+      setInputs(
+        await navigator.mediaDevices.enumerateDevices().catch(() => []),
       );
+    } catch (cause) {
+      devices.closeInputs();
+      const name = cause instanceof Error ? cause.name : "";
+      if (name === "NotAllowedError")
+        setError(
+          "Allow device access in the browser’s site settings, then try again.",
+        );
+      else if (name === "NotFoundError")
+        setError("Connect the required devices and try again.");
+      else
+        setError(
+          "Couldn’t open your devices. Close other apps using them and try again.",
+        );
     } finally {
       setLoading(false);
     }
   }
   useEffect(() => {
     if (!enabled) return;
-    if (video.current && devices.camera) devices.camera.attach(video.current);
+    const camera = devices.camera;
+    const element = video.current;
+    if (element && camera) camera.attach(element);
     let good = 0;
     const timer = setInterval(() => {
       const value = devices.level();
       setLevel(value);
-      if (value > 0.05 && value < 0.97) setSound(true);
-      try {
-        good = devices.face() ? good + 1 : 0;
-        setFace(good >= 4);
-      } catch {
-        setError("Camera check failed. Retry or ask for an accommodation.");
-        setFace(false);
-      }
+      if (devices.mic?.mediaStreamTrack.readyState !== "live") {
+        setSound(false);
+        setError(
+          "Microphone disconnected. Reconnect it and retry the device check.",
+        );
+      } else if (value > 0.05 && value < 0.97) setSound(true);
+      if (!camera) return;
+      const status =
+        devices.framing?.inspect(devices.frame, camera.mediaStreamTrack) ??
+        "waiting";
+      good = status === "ready" ? good + 1 : 0;
+      setFraming(status === "ready" && good < 4 ? "waiting" : status);
+      if (status !== "manual") setConfirmed(false);
     }, 130);
     return () => {
       clearInterval(timer);
-      devices.camera?.detach();
+      if (element) camera?.detach(element);
     };
   }, [devices, enabled]);
   return (
@@ -572,7 +831,7 @@ function DeviceCheck({
           ? "The camera requirement is waived."
           : "Keep one face visible in good light. Chakra checks framing locally without identifying you."}
       </p>
-      {!waivers.fullscreen && !fullscreen ? (
+      {needsFullscreen ? (
         <FullScreen setError={setError} />
       ) : (
         <Button
@@ -581,13 +840,19 @@ function DeviceCheck({
           onClick={() => void connect()}
         >
           {loading
-            ? "Checking…"
+            ? "Waiting for device access…"
             : enabled
               ? "Retry device check"
               : waivers.camera
                 ? "Enable microphone"
                 : "Enable camera and microphone"}
         </Button>
+      )}
+      {loading && (
+        <output className={s.notice}>
+          Accept the browser permission prompts when you’re ready. The checks
+          will start automatically.
+        </output>
       )}
       {error && (
         <p role="alert" className={s.alert}>
@@ -605,10 +870,26 @@ function DeviceCheck({
                 muted
                 playsInline
               />
-              <p>
+              <p aria-live="polite">
                 <Camera />
-                {face ? "Framing looks good" : "Center one face in the frame"}
+                {framing === "ready"
+                  ? "Framing looks good"
+                  : framing === "manual"
+                    ? "Camera connected. Automatic framing is unavailable in this browser."
+                    : framing === "waiting"
+                      ? "Checking camera frames…"
+                      : "Center one face in the frame"}
               </p>
+              {framing === "manual" && (
+                <label className={s.choice}>
+                  <input
+                    type="checkbox"
+                    checked={confirmed}
+                    onChange={(e) => setConfirmed(e.target.checked)}
+                  />
+                  I can see my face clearly in the live preview.
+                </label>
+              )}
             </>
           )}
           {(["audioinput", "videoinput"] as const)
@@ -679,15 +960,17 @@ function DeviceCheck({
         Need an accommodation? Ask the recruiter to waive camera or fullscreen
         checks, then reopen your invitation.
       </small>
+      {enabled && remaining.length > 0 && (
+        <output className={s.notice}>
+          To continue, {remaining.join(", ")}.
+        </output>
+      )}
       <ShineButton
-        disabled={
-          !enabled ||
-          !heard ||
-          !face ||
-          !sound ||
-          (!waivers.fullscreen && !fullscreen)
-        }
-        onClick={next}
+        disabled={!enabled || loading || remaining.length > 0}
+        onClick={() => {
+          if (framing === "manual" && confirmed) devices.framing?.confirm();
+          next();
+        }}
       >
         Continue <ArrowRight />
       </ShineButton>

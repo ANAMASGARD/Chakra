@@ -6,7 +6,7 @@ Memory for humans and coding agents: what exists today, why we chose it, and wha
 
 Chakra is an **AI voice interviewer** for structured first-round technical screens. Recruiters define a role, duration and rubric. Candidates register through an invitation link. The goal is to support every evaluation with timestamped evidence and leave the hiring decision to a recruiter.
 
-**Current scope, 2026-12-20.** [Chakra](https://chakra.superacharya.com) now supports consented voice interviews, optional private recording, transcript-backed rubric reports and recruiter decisions. [Architecture](https://chakra.superacharya.com/architecture) explains the recovery path and the concurrency target. The single live rehearsal used synthetic speech and an isolated database.
+**Current scope, 2026-12-20.** [Chakra](https://chakra.superacharya.com) supports English and Hindi interviews with an optional video interviewer, private recording, transcript-backed rubric reports and recruiter decisions. [Architecture](https://chakra.superacharya.com/architecture) explains recovery and the concurrency target.
 
 ---
 
@@ -210,6 +210,20 @@ The private `session_context` lookup checks registration and interview access ag
 
 ---
 
+### 12. Bilingual video interviews and screen setup (2026-12-20)
+
+- Candidates choose Mateo with Gnani Avinash or Zahra with Gnani Shivani. Mateo is the default. The optional Simli video requires separate consent. The voice orb remains available if the candidate declines video, turns it off or loses the avatar connection. The worker keeps the selected voice and original deadline.
+- The LiveKit room shows the webcam inset, current question and a collapsible transcript with names and timestamps. Candidates can mute, pause, resume, repeat a question and end the interview. Pause stops devices and recording while the clock continues. Explicit language requests and repeats stay out of scoring evidence.
+- FastAPI snapshots the `voice-v2` consent and respects earlier consent on recovery. The browser confirms the selected audio subscription before the interviewer speaks. Simli receives directed interviewer audio and publishes its own audio and video. It cannot subscribe to candidate tracks. Recording follows the active speaker when the worker switches to direct voice.
+- With screen recording selected, consent comes first, then a local monitor preview, camera and microphone checks, and fullscreen at the final step. Sharing a tab or window prompts a retry. A blank feed blocks confirmation. A small preview keeps the monitor stream active through device checks. Replacing a lost display during setup preserves completed input checks. Audio and transcript-only setups skip screen capture.
+- Camera checks allow time for permission prompts and retry unreadable frames through a local canvas. If the detector is unavailable, candidates confirm a live preview. Disconnects and failed framing still require attention.
+
+**Local verification.** A clean npm install, Biome, 12 web tests and a production build passed. Ruff checks and formatting passed in both Python projects. All 46 API tests passed on disposable pgvector, including live OpenAI embeddings. The agent passed 15 tests and its CLI import check. FastAPI health returned HTTP 200. Simli validated both preset IDs. Synthetic browser checks covered delayed permissions, rejected and blank shares, recovery, fullscreen loss and resume. A three-minute local interview also reached the end screen on Fedora.
+
+**Test isolation.** An earlier desktop capture included a browser tab outside the intended test window. The temporary clip and extracted frame were removed. Automated screen tests should supply generated video tracks and keep access to the desktop disabled.
+
+---
+
 ## Repository map (agent quick reference)
 
 | Path | Role |
@@ -230,7 +244,9 @@ The private `session_context` lookup checks registration and interview access ag
 | `api/database.py`, `schema.sql`, `materials.py`, `processing.py` | Neon schema, private storage, source processing, retrieval and cleanup |
 | `api/github_projects.py`, `api/source_text.py` | GitHub request limits, source attribution and text cleanup |
 | `api/test_interviews.py`, `api/test_sources.py`, `web/tests/candidate-import.test.ts` | API integration, retrieval, source and CSV import tests |
-| `agent/agent.py`, `agent/interviewer.py` | LiveKit worker, speech providers, interview pacing and recovery |
+| `web/app/invite/screen-check.tsx`, `screen.ts`, `framing.ts` | Monitor selection, local preview and camera checks |
+| `web/app/invite/stage.tsx`, `room-view.tsx`, `captions.ts` | LiveKit controls, speaker selection, orb, video and transcript |
+| `agent/agent.py`, `agent/interviewer.py`, `agent/avatar.py`, `agent/captions.py` | Speech providers, bilingual pacing, Simli output, captions and recovery |
 | `agent/Dockerfile`, `agent/livekit.toml` | LiveKit Cloud build and deployment target |
 | `api/test_voice.py`, `agent/test_interviewer.py` | Consent, lease isolation, reconnects, recording, evaluation and turn behavior |
 | `neon.ts` | Neon IaC (buckets, branch policy); `neon deploy` at repo root |
@@ -263,7 +279,8 @@ The private `session_context` lookup checks registration and interview access ag
 | `a05ee8d` | Three-step interview setup, rubric editor, candidate preview and draft activation |
 | `61298ab` | Recruiter persistence, candidate imports, pgvector retrieval, Resend registration and Vercel deployment |
 | `f5c74ca` | GitHub enrichment, LinkedIn PDF fallback, shared quota handling and verified retrieval |
-| `feat: add live voice interviews, private replay and rubric reviews` | LiveKit interviews, reconnect recovery, R2 recording, transcript citations and recruiter decisions |
+| `a22216e` | LiveKit interviews, reconnect recovery, R2 recording, transcript citations and recruiter decisions |
+| `feat: add bilingual Simli interviews and screen-first device checks` | Consented video, LiveKit controls, live captions and setup recovery |
 
 Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 

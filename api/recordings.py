@@ -45,16 +45,23 @@ def path(session, segment):
     return f"interviews/{session}/{segment}.mp4"
 
 
+def speaker(a):
+    point = a.get("checkpoint", {})
+    if point.get("output") == "avatar":
+        return point["avatarIdentity"]
+    return a["worker_identity"]
+
+
 def capture(a, segment):
     sid = a["id"]
     audio = api.AudioConfig(
         routes=[
             api.AudioRoute(participant_identity=name)
-            for name in [rooms.identity(sid), a["worker_identity"]]
+            for name in [rooms.identity(sid), speaker(a)]
         ]
     )
     source = api.MediaSource(audio=audio)
-    # The browser publishes a single screen track with the consented webcam inset.
+    # The shared display already includes the candidate's local webcam tile.
     if a["recording"] == "screen":
         source.participant_video.CopyFrom(
             api.ParticipantVideo(identity=rooms.identity(sid), prefer_screen_share=True)

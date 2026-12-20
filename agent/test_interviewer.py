@@ -1,12 +1,12 @@
 """Offline policy and worker checks. No rooms, microphones or provider requests."""
 
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
-from livekit.agents import StopResponse, llm
+from livekit.agents import Agent, StopResponse, llm
 
 from agent import Interviewer, background
-from interviewer import Interview
+from interviewer import Interview, command_only, language_request, safe_question
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
@@ -53,6 +53,108 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Restate", resumed.guidance())
         self.assertIn("after a write", resumed.guidance())
         self.assertEqual(resumed.topic, 1)
+
+    def test_switch(self):
+        self.assertIn("hi-IN", self.i.guidance("इस मॉडल को मैंने खुद बनाया था"))
+        self.assertIn("en-IN", self.i.guidance("I built the classifier"))
+
+    def test_hindi_preference(self):
+        self.assertIn("hi-IN", self.i.guidance("कृपया अब हिंदी में बात कीजिए।"))
+        self.assertEqual(self.i.probes, 0)
+        self.assertIn("hi-IN", self.i.guidance("I trained the embedding model"))
+        self.assertIn("en-IN", self.i.guidance("Please continue in English."))
+        self.assertEqual(self.i.probes, 1)
+
+    def test_language_words_in_an_answer_do_not_change_preference(self):
+        self.i.guidance("Please speak in Hindi")
+        self.i.guidance("I trained this model in English")
+        self.assertEqual(self.i.preference, "hi-IN")
+        self.assertEqual(self.i.probes, 1)
+
+    def test_interviewers(self):
+        from avatar import PROFILES
+
+        self.assertEqual(
+            {k: v.voice for k, v in PROFILES.items()},
+            {"mateo": "Avinash", "zahra": "Shivani"},
+        )
+
+    async def test_replay_unfinished_question_on_voice_fallback(self):
+        self.i.question = "Describe the service."
+        self.i.language = "hi-IN"
+        question = "कैश से डेटा कैसे हटाया?"
+
+        async def generation(*args):
+            yield question
+
+        with patch.object(Agent.default, "llm_node", generation):
+            node = Interviewer(self.i, []).llm_node(None, None, None)
+            self.assertEqual(await anext(node), question)
+        self.assertEqual(self.i.pending, question)
+        self.i.saved_turn(llm.ChatMessage(role="assistant", content=[question]))
+        self.assertFalse(self.i.pending)
+        self.assertEqual(self.i.question, question)
+
+    def test_sensitive_questions_are_replaced(self):
+        note = "I designed the order service and ran six replicas in production"
+        self.i.notes = [{"content": note}]
+        for value in [
+            "Repeat test@example.com",
+            note,
+            "Read https://example.com",
+            "Call 9876543210",
+        ]:
+            self.assertEqual(
+                safe_question(value, self.i), "How did you test your solution?"
+            )
+        self.i.candidate_name = "Jane Smith"
+        for value in ["Jane, how did you test?", "Is this at private.example.dev?"]:
+            self.assertEqual(
+                safe_question(value, self.i), "How did you test your solution?"
+            )
+
+    def test_language_controls_are_not_technical_answers(self):
+        for request in [
+            "फिर से पूछिए।",
+            "दोबारा पूछिए।",
+            "Can you please repeat that?",
+            "कृपया अब हिंदी में बात कीजिए।",
+        ]:
+            self.assertTrue(command_only(request), request)
+        for answer in [
+            "I repeat the transaction after a timeout.",
+            "I use English embeddings for the retrieval step.",
+            "मैंने हिंदी में डेटा इकट्ठा किया।",
+        ]:
+            self.assertFalse(command_only(answer), answer)
+            self.assertIsNone(language_request(answer))
+
+    def test_avatar_must_have_both_unmuted_tracks(self):
+        from livekit import rtc
+
+        from avatar import InterviewAvatar
+
+        avatar = Mock(identity="avatar")
+        tracks = {
+            "audio": Mock(kind=rtc.TrackKind.KIND_AUDIO, muted=False),
+            "video": Mock(kind=rtc.TrackKind.KIND_VIDEO, muted=False),
+        }
+        avatar.ctx.room.remote_participants = {
+            "avatar": Mock(track_publications=tracks)
+        }
+        self.assertTrue(InterviewAvatar.connected(avatar))
+        tracks["video"].muted = True
+        self.assertFalse(InterviewAvatar.connected(avatar))
+        del tracks["video"]
+        self.assertFalse(InterviewAvatar.connected(avatar))
+
+    async def test_avatar_unavailable_falls_back(self):
+        from avatar import start_avatar
+
+        avatar = AsyncMock()
+        for error in (TimeoutError, RuntimeError, KeyError, ValueError):
+            avatar.connect.side_effect = error()
+            self.assertIsNone(await start_avatar(avatar, Mock(), Mock()))
 
     def test_interrupt(self):
         item = llm.ChatMessage(
