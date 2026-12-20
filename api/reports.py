@@ -65,10 +65,12 @@ def evaluate(session=None):
             )
     except (httpx.HTTPError, KeyError, ValueError, TypeError, StopIteration):
         with transaction() as db:
-            db.execute(
+            failed = db.execute(
                 "UPDATE evaluation_jobs SET state='failed' WHERE session_id=%s AND lease=%s",
                 (sid, job["lease"]),
-            )
+            ).rowcount
+        if failed:
+            observability.operation("evaluation_failed")
         return
     scores = [s["score"] for s in results if s["score"] is not None]
     average = (

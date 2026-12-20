@@ -1,10 +1,18 @@
 import base64
+import hmac
 import os
 from functools import lru_cache
 from typing import Annotated
 
 import jwt
 from fastapi import Depends, HTTPException, Request
+
+
+def worker_authorized(request: Request) -> bool:
+    secret = os.getenv("CHAKRA_WORKER_SECRET")
+    return bool(secret) and hmac.compare_digest(
+        request.headers.get("authorization", "").encode(), f"Bearer {secret}".encode()
+    )
 
 
 @lru_cache

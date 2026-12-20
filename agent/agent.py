@@ -54,6 +54,13 @@ def prewarm(proc):
 server.setup_fnc = prewarm
 
 
+@server.once("worker_registered")
+def registered(_worker_id, _server_info):
+    # No room or model needed. Never block registration on the collector.
+    if voice_trace.enabled():
+        asyncio.get_running_loop().create_task(voice_trace.check())
+
+
 class Control:
     def __init__(self, http, sid, parent=None):
         self.http = http
@@ -113,7 +120,9 @@ class Interviewer(Agent):
             if self.confirmed and last.id == self.confirmed[0]:
                 hint = self.confirmed[1]
             else:
-                hint = copy(self.interview).guidance(last.text_content or "")
+                hint = copy(self.interview).guidance(
+                    last.text_content or "", speculative=True
+                )
             ctx.add_message(role="system", content=hint)
         return ctx
 
@@ -170,7 +179,7 @@ class Interviewer(Agent):
             if closing := self.closing_text():
                 yield closing
             return
-        question = safe_question(text, interview)
+        question = interview.screen_reply(text)
         if not PREEMPTIVE:
             interview.pending = question
         yield question
@@ -206,7 +215,9 @@ class Interviewer(Agent):
     async def on_user_turn_completed(self, turn_ctx, new_message):
         if not self.interview.running or not self.interview.remaining:
             raise StopResponse()
-        hint = self.interview.guidance(new_message.text_content or "")
+        hint = self.interview.guidance(
+            new_message.text_content or "", speculative=PREEMPTIVE
+        )
         if PREEMPTIVE:
             self.confirmed = (new_message.id, hint)
         else:
@@ -537,6 +548,7 @@ async def entrypoint(ctx: JobContext):
         log.warning("Session closed or authorization unavailable.")
     finally:
         ctx.shutdown()
+        await voice_trace.flush()
 
 
 if __name__ == "__main__":

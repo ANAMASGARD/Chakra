@@ -8,6 +8,8 @@ Chakra is an **AI voice interviewer** for structured first-round technical scree
 
 **Current scope, 2026-12-20.** [Chakra](https://chakra.superacharya.com) supports 3–60 minute English and Hindi interviews with an optional video interviewer. Recruiters can check scores against timestamped answers, replay or download consented recordings and make the final decision. [Architecture](https://chakra.superacharya.com/architecture) explains recovery, measured API performance and the path to 10,000 simultaneous interviews.
 
+**Production monitoring.** FastAPI and the LiveKit worker export OpenTelemetry signals to Grafana Cloud. The latest release passed 102 offline tests. Both services reported successful export of the same registration trace. Independent readback from Grafana and a hosted interview with the new follow-up logic remain open.
+
 ---
 
 ## Decisions and rationale
@@ -272,6 +274,36 @@ The local rehearsal used a separate database on the app served at port 3100. Its
 
 ---
 
+### 14. Production OpenTelemetry, Grafana and interview follow-ups (2026-12-20)
+
+#### What changed
+
+- **Follow-ups.** “Because I tested it” used to advance the interview on two keywords. Chakra now asks for a specific test case and its result. During a confirmed reply, the existing question model can request an early transition when the answer explains a relevant action, its rationale and concrete validation. The worker screens the question and strips the internal transition marker before speech and transcript storage. The two-probe limit, time budget, explicit skip and closing rules still apply. This uses no extra model request.
+- **Tracing.** The worker and FastAPI send OTLP over HTTPS directly to Grafana Cloud. Each worker registration makes one authenticated check against `POST /internal/telemetry/check`. The API accepts a parent trace only from an authenticated worker on the control routes. The check uses a separate counter and opens no interview room.
+- **Metrics.** `chakra.voice.latency` separates turn detection, transcription, model response, first token, synthesis and estimated browser playback. `chakra.voice.events` counts interruptions and connection changes. `chakra.voice.operations` distinguishes failed dispatches, expired starts, worker replacements and failed evaluations. A replacement can represent successful recovery. These signals do not influence grades.
+- **Delivery and privacy.** Vercel flushes telemetry after the response and background tasks. Each process has a distinct metric identity. Skipping unchanged counters and histograms reduced exports from 39 to 5 in a local replay with 22 browser polls. The API limits exported metrics and labels to the approved set. Spans use route templates and omit transcript content, candidate identifiers and raw errors. The worker uses a private exporter and flushes at shutdown.
+- **Operations.** Added a [six-panel dashboard for import](docs/observability/chakra-grafana.json) and a [verification guide](docs/research/grafana-cloud.md). The [architecture page](https://chakra.superacharya.com/architecture) explains how monitoring informs scaling decisions. Neon remains authoritative for turns, leases and deadlines. Redis is a future option if measurements show contention. The 10,000-interview figure remains a capacity projection.
+
+#### Verification
+
+| Check | Result |
+| --- | --- |
+| FastAPI | 65 tests passed on disposable PostgreSQL with pgvector. The live embedding test was skipped. |
+| LiveKit worker | 25 tests passed, including vague English and Hindi answers, invalid transition markers, speculative replies and deadline handling. The CLI import check passed. |
+| Next.js | 12 tests passed. Biome, TypeScript and the production build passed. Checked the built architecture page at 390 and 1366 pixels and verified keyboard access to the home link. |
+| Total | **102 offline tests passed, 1 paid test skipped.** Ruff lint, formatting and lockfile checks passed for both Python projects. No paid provider calls were made for this release. |
+| Local recovery | Terminated the worker after a synthetic turn in a local LiveKit room. Its replacement preserved history, unique turn IDs and the original deadline. All 17 interview spans shared one trace with resolved parent links. |
+| Local collector | Received all six timing stages, interruptions, disconnects, reconnects and a simulated evaluation failure. The captured telemetry excluded the test answer, error text and credentials. |
+| Dashboard | All seven PromQL queries parsed successfully. Import and rendered panels in the hosted stack remain unverified. |
+
+#### Production deployments and evidence
+
+- Vercel marked the [FastAPI deployment](https://vercel.com/anamasgards-projects/chakra-api/3Q2SixxKNf3pemJ4MeGAEYYcDBFe) and [Next.js deployment](https://vercel.com/anamasgards-projects/chakra-web/D82dWRaFsMffrSkVjcoUpkoegdda) ready. The [API health endpoint](https://chakra-api.vercel.app/api/health) and the live architecture page returned HTTP 200.
+- LiveKit Cloud reported worker version `yX6mvSHrPqDg` running in `ap-south` with one replica. The authenticated registration check returned 200 and the anonymous check returned 403. Worker and API logs reported successful export with the same trace ID. The API also confirmed metric export.
+- Rotated the Grafana ingestion credential and configured it only on the API and worker. Synthetic writes to the trace and metric endpoints both returned HTTP 200. Grafana's setup check confirmed ingestion. Separate Tempo and Prometheus queries returned 401 with the write credential, so stored production spans and metric values were not independently verified. Registration checks do not measure live speech latency.
+
+---
+
 ## Repository map (agent quick reference)
 
 | Path | Role |
@@ -288,6 +320,8 @@ The local rehearsal used a separate database on the app served at port 3100. Its
 | `web/app/architecture/`, `api/test_capacity.py` | Architecture diagrams, capacity assumptions and repeatable API simulation |
 | `api/evidence.py`, `api/test_evidence.py` | Scoring anchors, blinded verification and evidence regression tests |
 | `api/observability.py`, `agent/voice_trace.py` | OTLP export, trace propagation and voice timings |
+| `api/test_observability.py`, `agent/test_voice_trace.py` | Authentication, export filtering, flush failures and worker registration checks |
+| `docs/observability/chakra-grafana.json`, `docs/research/grafana-cloud.md` | Importable dashboard, queries and verification steps |
 | `api/attempts.py`, `rooms.py`, `recordings.py`, `reports.py` | Attempt lifecycle, LiveKit, R2 and evidence checks |
 | `web/components/ui/`, `web/components/charts/`, `web/components/shine.tsx` | Shared controls, charts and primary actions |
 | `web/public/dashboard/` | Sample candidate portraits |
@@ -309,7 +343,8 @@ The local rehearsal used a separate database on the app served at port 3100. Its
 
 ## Environment and secrets (agents: do not commit or print)
 
-- Configure `OTEL_EXPORTER_OTLP_ENDPOINT` and optional `OTEL_EXPORTER_OTLP_HEADERS` on the API and worker for external telemetry. Leave the endpoint unset to disable export. Worker flag `CHAKRA_PREEMPTIVE_GENERATION=1` permits one speculative model request on a short answer. It defaults off because discarded responses can consume credits.
+- Follow the [Grafana setup guide](api/README.md#grafana-cloud-free). Both services use `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`. Use `OTEL_EXPORTER_OTLP_HEADERS` on FastAPI and the decoded authorization value in `CHAKRA_OTLP_AUTHORIZATION` on the LiveKit worker. Keep ingestion credentials out of Next.js. Leave the endpoint unset to disable export.
+- Worker flag `CHAKRA_PREEMPTIVE_GENERATION=1` permits one speculative model request on a short answer. It defaults off because discarded responses can consume credits.
 - See [the API setup guide](api/README.md) and [variable names](api/.env.example). Keep database, storage, OpenAI, Resend, OTP and cron secrets server-side. Vercel uses the `CHAKRA_AWS_*` names for API storage. Keep `.env.local`, `.neon` and `.vercel/` out of Git.
 - Set `CHAKRA_API_URL` before building the web app. Production uses `https://chakra-api.vercel.app`. The local default is `http://127.0.0.1:8000`.
 - The [voice deployment guide](api/README.md#voice-worker-and-recording) covers the worker, LiveKit events and R2. FastAPI and the voice worker share `CHAKRA_WORKER_SECRET`. The worker uses `CHAKRA_INTERNAL_API_URL` for session control. Keep speech, model and storage credentials out of browser bundles and build logs.
@@ -335,6 +370,7 @@ The local rehearsal used a separate database on the app served at port 3100. Its
 | `9d7e79b` | Consented video, LiveKit controls, live captions and setup recovery |
 | `8c7325a` | Deployment records and hosted interview verification |
 | `70ed602` | Evidence verification, custom durations, private downloads, voice timing, recovery and telemetry |
+| `28cbf8a` | Interview release notes, verification results and deployment records |
 
 Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
@@ -345,7 +381,7 @@ Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 - The deployed app uses Clerk development credentials. Real inbox delivery and code entry together still need a hosted check.
 - The hosted API and daily maintenance job are deployed. A continuously running hosted processing worker and delivery-event tracking remain open.
 - GitHub runs anonymously until a dedicated public-read token is configured. Monitor quota delays and processing latency before increasing import volume.
-- Production OTLP collector configuration and end-to-end trace verification remain open. The local receiver was temporary.
+- Production export is active. Check stored registration spans in Tempo, query the health counter in Prometheus and validate the imported dashboard with read access. Verify the new follow-up behavior and voice metrics during a separately authorized hosted interview.
 - A recording check found avatar mouth movement during the four interviewer turns. Mixed audio leaves precise lip sync uncertain. Hosted checks still need to cover personalized retrieval, both voices, Hindi speech, worker replacement, reconnection and the new player together.
 - Compare the new scores with human-reviewed examples, including paraphrases, adversarial responses and equivalent answers across languages. Measure the new voice latency distribution and live concurrency separately from the API simulation.
 - The GitHub repository is private. Confirm evaluator access, review the README and system design, and prepare a shareable 3–5 minute walkthrough featuring a real interview before sending the submission.
@@ -355,7 +391,7 @@ Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
 ## Suggested next steps for agents
 
-1. Connect the production collector and verify trace continuity and privacy. Use a controlled inbox for the next hosted registration test. Confirm that a second candidate cannot access the first candidate's materials.
+1. Follow the [Grafana verification guide](docs/research/grafana-cloud.md) with read access separate from ingestion credentials. Use a controlled inbox for the next hosted registration test. Confirm that a second candidate cannot access the first candidate's materials.
 2. With separate live-test approval, use an H.264-capable browser to check avatar rendering, bilingual speech, personalized retrieval, re-sharing and worker replacement. Verify that device checks stay out of the transcript.
 3. Compare speech recognition against audio across accents and technical terms. Benchmark consented sessions at increasing concurrency before raising limits.
 

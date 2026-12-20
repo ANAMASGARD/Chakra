@@ -72,9 +72,30 @@ The API checks ownership and issues an HTTP-only cookie scoped to a single attem
 
 ### Monitoring and load checks
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` on the API and agent to the base URL of an OTLP/HTTP collector. For a local collector listening on port 4318, use `http://127.0.0.1:4318`. Set `OTEL_EXPORTER_OTLP_HEADERS` in server secrets if required. Leave the endpoint unset to disable external export. The API emits metrics and traces. The worker emits explicit spans under `chakra-agent`, including the model stream, first audio frame and final transcription when a speech boundary is available. The API uses route templates and propagates the attempt trace through dispatch and worker HTTP requests. The browser reports audio timing estimates to FastAPI. No collector credentials are sent to the browser.
+FastAPI exports metrics and traces as `chakra-api`. The worker exports explicit spans as `chakra-agent`, including the model stream, first audio frame and final transcription when a speech boundary is available. The API uses route templates and propagates the attempt trace through dispatch and authenticated worker HTTP requests. The browser reports audio timing estimates to FastAPI. Keep credentials out of Next.js. Do not enable automatic export of prompts, transcripts or raw logs.
+
+#### Grafana Cloud Free
+
+1. In the stack's [OpenTelemetry configuration](https://grafana.com/docs/grafana-cloud/send-data/otlp/send-data-otlp/), generate an ingestion token with metrics and traces write access. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to the HTTPS base ending in `/otlp` and `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` on both services. For local testing use `http://127.0.0.1:4318` with no credentials.
+2. On the Vercel **chakra-api** production project, store the generated `OTEL_EXPORTER_OTLP_HEADERS` as a sensitive variable. Use `Authorization=Basic%20…`. Redeploy the API. It flushes spans after response tasks and exports cumulative metrics when measurements change. Each warm process has a distinct instance ID.
+3. On LiveKit Cloud, store only the decoded header value `Basic …` in `CHAKRA_OTLP_AUTHORIZATION` with the literal space. This limits the credential to Chakra's private exporter. Use `lk agent update-secrets --secrets-file <private-file>` without `--overwrite` to preserve other secrets. Remove the temporary file. Leave the endpoint unset or set `OTEL_SDK_DISABLED=true` to disable Chakra export.
+4. Once per worker startup, the worker calls `POST /internal/telemetry/check` using its existing API credential. No room, model or candidate is needed. Check the two deployment logs for matching `OTLP worker trace` and `OTLP API trace` IDs and `SUCCESS`. The API also reports the first check metric export. In Grafana Explore, select Tempo and search by trace ID. Verify that `worker.registered` is the parent of the API check. Look for `chakra_telemetry_checks_total{job="chakra-api"}` in Prometheus. Export success confirms transport acceptance. Querying Grafana separately verifies storage.
+
+For an active interview window, use these PromQL queries in Explore. Replace `0.95` with `0.50` for the median. Sparse series need multiple samples per instance for rates. Recruiter Analytics computes percentiles from the owner’s stored events across interviews. The Grafana window can cover a different population.
+
+```promql
+histogram_quantile(0.95, sum by (stage, le) (rate(chakra_voice_latency_milliseconds_bucket{job="chakra-api"}[15m])))
+
+sum by (event) (increase(chakra_voice_events_total{job="chakra-api", event=~"interrupted|false_interruption|disconnect|reconnect"}[15m]))
+
+sum by (outcome) (increase(chakra_voice_operations_total{job="chakra-api"}[15m]))
+```
 
 Use `chakra.voice.latency` (milliseconds) by stage and `chakra.voice.events` by event. Compare first model token with the screened question, then check synthesis and browser estimates. Analytics computes p50 and p95 from the owning recruiter's events. Treat 1,000 ms median and 2,000 ms p95 playback as targets. Browser level detection does not measure physical loudspeaker output.
+
+The [Grafana verification guide](../docs/research/grafana-cloud.md) covers trace lookup and interpreting sparse samples. A failed dispatch can be retried. A setup expiry means the interview never began. A worker replacement records a handoff. A failed evaluation requires a review before retry. These counts do not affect scoring.
+
+During a confirmed reply, the question model checks for a relevant action, rationale and specific validation. It can request an early topic transition in the same response. The worker removes the marker and screens the question before speaking. Vague test claims prompt a concrete example. The two-probe cap, topic budget, skip and closing rules still apply.
 
 The worker checks the first complete question before synthesis. Set `CHAKRA_PREEMPTIVE_GENERATION=1` on the worker to allow one speculative model request on short answers. This can use extra credits. Synthesis waits for a confirmed turn. Without the flag, both generation and synthesis wait.
 

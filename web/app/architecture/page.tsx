@@ -61,7 +61,7 @@ const flows = [
       "p50 and p95 in Analytics",
     ],
     description:
-      "The worker reports turn detection, transcription, model and speech synthesis times. The browser estimates when a reply becomes audible from audio levels. FastAPI saves these measurements separately from grades. An optional OpenTelemetry collector receives traces and metrics without the conversation text.",
+      "The worker reports turn detection, transcription, model and speech synthesis times. The browser estimates when a reply becomes audible from audio levels. FastAPI saves these measurements separately from grades. OpenTelemetry links worker and API traces in Grafana Cloud. The exported metrics cover latency, interruptions, reconnects and failures. Transcripts and candidate details stay out of telemetry.",
   },
 ];
 export default function Architecture() {
@@ -153,6 +153,12 @@ export default function Architecture() {
             its lease every 2.5 seconds. At 10,000 calls that projects to about
             6,000 control requests per second, before turn saves, startup and
             recovery traffic.
+          </p>
+          <p>
+            Neon PostgreSQL holds the interview state, worker leases and
+            evaluation jobs. If traces show database contention, we could move
+            short-lived coordination and rate limits to Redis. PostgreSQL would
+            remain the source of truth for saved turns and deadlines.
           </p>
           <aside className="rounded-2xl bg-blue-950 p-5">
             <h3 className="font-semibold text-blue-200">Local simulation</h3>

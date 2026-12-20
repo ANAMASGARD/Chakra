@@ -20,7 +20,7 @@ import rooms
 from database import transaction
 from interviews import Model
 from invitations import COOKIE, digest
-from security import Owner
+from security import Owner, worker_authorized
 
 router = APIRouter()
 public = APIRouter(prefix="/public/attempts")
@@ -321,6 +321,7 @@ def dispatch(session, replace, parent):
             db.execute(
                 "UPDATE attempts SET dispatch_until=NULL WHERE id=%s", (session,)
             )
+        observability.operation("dispatch_failed")
         raise HTTPException(
             503, "The interviewer is unavailable. Retry joining."
         ) from None
@@ -380,6 +381,7 @@ def event(db, session, eid, kind, value=None):
             latency.record(value, {"stage": kind})
         else:
             events.add(count, {"event": kind})
+        observability.metrics_changed.set()
     return bool(saved)
 
 
@@ -414,6 +416,8 @@ def finish(db, session, reason):
             "INSERT INTO consent_events(session_id,policy,scopes) VALUES (%s,%s,%s)",
             (session, a["policy"] or "voice-v1", Jsonb({"withdrawn": True})),
         )
+    if reason == "timeout" and not a["started_at"]:
+        observability.operation("start_expired")
     event(db, session, "end", reason)
     return True
 
@@ -567,6 +571,7 @@ def finalize(session):
         rooms.close(session)
     except rooms.PROVIDER_ERRORS:
         events.add(1, {"event": "room_close_retry"})
+        observability.metrics_changed.set()
     else:
         with transaction() as db:
             db.execute("UPDATE attempts SET closed=true WHERE id=%s", (session,))
@@ -574,13 +579,7 @@ def finalize(session):
 
 
 def worker(db, session, request, *, claim=False, finishing=False):
-    secret = os.getenv("CHAKRA_WORKER_SECRET")
-    require(
-        secret
-        and hmac.compare_digest(
-            request.headers.get("authorization", ""), "Bearer " + secret
-        )
-    )
+    require(worker_authorized(request))
     a = db.execute(
         """SELECT a.*,i.status,c.verified_at,c.authorized_at,c.name,
         CASE WHEN a.snapshot->>'mode'='general' THEN i.token ELSE c.token END AS current_token
@@ -618,6 +617,7 @@ def claim(session: UUID, body: Claim, request: Request):
         )
         lease = uuid4()
         if a["worker_identity"]:
+            observability.operation("worker_replaced")
             # A recording mixes two specific LiveKit identities. Rotate the
             # segment before allowing the new interviewer to speak.
             if a["recording"] != "none":

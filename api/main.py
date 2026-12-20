@@ -4,6 +4,7 @@ import os
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from opentelemetry.trace import StatusCode
 
 import attempts
 import interviews
@@ -13,6 +14,7 @@ import observability
 import processing
 import recordings
 import reports
+from security import worker_authorized
 
 # Configure after the local environment has been loaded by database.py.
 observability.tracer = observability.configure()
@@ -57,8 +59,23 @@ async def private(request: Request, call_next):
     with observability.request_span(request) as span:
         response = await call_next(request)
         span.set_attribute("http.response.status_code", response.status_code)
+        if response.status_code >= 500:
+            span.set_status(StatusCode.ERROR)
     response.headers["Cache-Control"] = "private, no-store"
     return response
+
+
+if os.getenv("VERCEL") and observability.traces:
+    app.add_middleware(observability.FlushAfterRequest)
+
+
+@app.post("/internal/telemetry/check", include_in_schema=False)
+def telemetry_check(request: Request):
+    if not worker_authorized(request):
+        raise HTTPException(403)
+    observability.checks.add(1)
+    observability.metrics_changed.set()
+    return {"status": "ok"}
 
 
 @app.get("/api/health")

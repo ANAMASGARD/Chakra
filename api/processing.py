@@ -15,6 +15,7 @@ from psycopg_pool import PoolTimeout
 
 from database import transaction
 from materials import BUCKET, chunks, extract, file_key, storage
+from observability import metrics_changed
 from source_text import MaterialError, RateLimited, clean_text
 
 MODEL = "text-embedding-3-small"
@@ -40,6 +41,7 @@ def embed(texts):
         json={"model": MODEL, "input": texts},
     )
     embedding_time.record(time.monotonic() - start_time)
+    metrics_changed.set()
     if response.status_code == 429:
         delay = response.headers.get("retry-after", "")
         raise RateLimited(int(delay) if delay.isdecimal() else 60)
@@ -151,6 +153,7 @@ def process_one():
         source_time.record(
             time.monotonic() - start, {"source": job["kind"], "outcome": outcome}
         )
+        metrics_changed.set()
     return True
 
 
@@ -239,6 +242,7 @@ def _retrieve(lookup, key, question):
             (*params, vector, MODEL, vector is not None),
         ).fetchone()
     query_time.record(time.monotonic() - start)
+    metrics_changed.set()
     if not current:
         return None
     current["retrieval"] = "ready" if vector else "unavailable"

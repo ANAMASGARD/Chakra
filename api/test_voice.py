@@ -763,3 +763,48 @@ def test_counter_events_not_in_latency(flow, monkeypatch):
     data = {m["kind"]: m for m in client.get(BASE + "voice-metrics").json()}
     assert data["interrupted"]["p50"] is None
     assert data["playback"]["p95"] == 1550
+
+
+def test_failed_evaluation_emits_one_failure_without_transcript(flow, monkeypatch):
+    from unittest.mock import Mock
+
+    import observability
+
+    client, payload = flow
+    sid, worker, headers = begin(client, payload)
+    client.post(worker + "heartbeat", headers=headers).raise_for_status()
+    counter = Mock()
+    monkeypatch.setattr(observability, "operations", counter)
+    monkeypatch.setattr(reports, "assess", Mock(side_effect=ValueError("private")))
+    client.post(PUBLIC + "end", json={"client": payload["client"]}).raise_for_status()
+    reports.evaluate(sid)
+    counter.add.assert_called_once_with(1, {"outcome": "evaluation_failed"})
+    with transaction() as db:
+        assert (
+            db.execute(
+                "SELECT state FROM evaluation_jobs WHERE session_id=%s", (sid,)
+            ).fetchone()["state"]
+            == "failed"
+        )
+
+
+def test_dispatch_failure_and_expired_setup_are_distinct(flow, monkeypatch):
+    from unittest.mock import Mock
+
+    import attempts
+    import observability
+
+    client, payload = flow
+    sid = client.post(PUBLIC + "start", json=payload).json()["id"]
+    counter = Mock()
+    monkeypatch.setattr(observability, "operations", counter)
+    monkeypatch.setattr(rooms, "dispatch", Mock(side_effect=TimeoutError))
+    with pytest.raises(attempts.HTTPException) as failure:
+        attempts.dispatch(sid, False, None)
+    assert failure.value.status_code == 503
+    counter.add.assert_called_once_with(1, {"outcome": "dispatch_failed"})
+    with transaction() as db:
+        assert attempts.finish(db, sid, "timeout")
+        assert not attempts.finish(db, sid, "timeout")
+    counter.add.assert_called_with(1, {"outcome": "start_expired"})
+    assert counter.add.call_count == 2
