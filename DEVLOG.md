@@ -6,7 +6,7 @@ Memory for humans and coding agents: what exists today, why we chose it, and wha
 
 Chakra is an **AI voice interviewer** for structured first-round technical screens. Recruiters define a role, duration and rubric. Candidates register through an invitation link. The goal is to support every evaluation with timestamped evidence and leave the hiring decision to a recruiter.
 
-**Current scope, 2026-12-20.** [Chakra](https://chakra.superacharya.com) supports English and Hindi interviews with an optional video interviewer, private recording, transcript-backed rubric reports and recruiter decisions. [Architecture](https://chakra.superacharya.com/architecture) explains recovery and the concurrency target.
+**Current scope, 2026-12-20.** [Chakra](https://chakra.superacharya.com) supports 3–60 minute English and Hindi interviews with an optional video interviewer. Recruiters can check scores against timestamped answers, replay or download consented recordings and make the final decision. [Architecture](https://chakra.superacharya.com/architecture) explains recovery, measured API performance and the path to 10,000 simultaneous interviews.
 
 ---
 
@@ -20,7 +20,7 @@ We chose **Neon** as the primary **PostgreSQL** host for Chakra’s application 
 
 **Why that matters for developers.** On some free or small-tier Postgres offerings (often discussed in comparison to **Supabase** or similar), an **idle** database can **suspend** or require a **cold start** that feels like “the DB is dead” — the next query may be slow or fail until the instance wakes, and local dev can be frustrating when you step away and come back. Neon’s model is built around **serverless Postgres**: wake on demand without the same “manually revive the project” workflow. We still use **pooled `DATABASE_URL`** for the app and **`DATABASE_URL_UNPOOLED`** for schema tools (Drizzle `push` / migrations), per Neon guidance.
 
-**Other Neon capabilities we aligned with.** Same platform provides **branching** (copy-on-write branches for features and previews), **Object Storage** (S3-compatible, branches with the project), and optional MCP/CLI for agents. We declared an `uploads` bucket in `neon.ts` for future interview artifacts (recordings metadata, exports) without adopting a separate S3 account yet.
+**Storage boundaries.** Neon PostgreSQL holds interview records, vector passages and recording metadata. Neon Object Storage holds uploaded candidate documents in the `uploads` bucket declared in `neon.ts`. LiveKit Egress writes consented MP4 files to a separate private Cloudflare R2 bucket.
 
 **Linked project (do not recreate casually).**
 
@@ -128,7 +128,7 @@ Replaced the dashboard placeholder with six routes under the existing Clerk-prot
 
 Recruiters now create and edit interviews in a three-step dialog. The form keeps entered values when moving between steps and uses the dashboard’s light and dark themes and shared shine buttons.
 
-1. **Details** — Enter a role title, choose a duration from 15 to 60 minutes and optionally describe the role. The candidate preview updates as the recruiter types, introduces Chakra as the AI interviewer and explains that recording and transcription require consent.
+1. **Details** — Enter a role title, choose a duration and optionally describe the role. The original presets spanned 15–60 minutes. Milestone 13 added a three-minute preset and custom durations. The candidate preview updates as the recruiter types, introduces Chakra as the AI interviewer and explains that recording and transcription require consent.
 2. **Rubric** — Choose suggested skills based on the role, enter custom criteria or paste one per line. The editor removes duplicates and includes the last typed skill even if the recruiter skips **Add**.
 3. **Review** — Check the setup and jump back to edit either section. A title is enough to save a draft at any step. Activation also requires at least one skill. Editing a paused interview keeps it paused.
 
@@ -232,6 +232,46 @@ The private `session_context` lookup checks registration and interview access ag
 
 ---
 
+### 13. Evidence checks, recording downloads and voice recovery (2026-12-20)
+
+**Release [`70ed602`](https://github.com/ANAMASGARD/Chakra/commit/70ed6021503f7643ba9f1b7e5c2beb7d5594603a0b1f7a91b08ef3055fbf48f8).** Both Vercel projects reported Ready for this commit. The [LiveKit Cloud worker](https://cloud.livekit.io/projects/d_chakra-c5xmms5m/agents/CA_MFncY3GL2WbJ) reported version `cG5ZHBzQqbEh` running with one replica in Mumbai (`ap-south`). The release checks used existing recordings and simulated speech. No additional paid interview ran.
+
+#### What changed
+
+- **Scoring.** The original validator accepted “I like coffee” as evidence for a hypothetical 5/5 in SQL indexing because the words appeared in the transcript. FastAPI still verifies the speaker, turn completion, exact quote and timestamp. A second pass with the same model now grades the excerpts against five scoring levels without seeing the proposed grade or rationale. A 4 needs separate quoted support for the action and its justification. A 5 also requires a failure case and a way to test the outcome. Disagreement or missing support leaves the skill unscored and suppresses the overall average. Earlier reports retain their scores and show a notice. A scored report can cost two model requests.
+- **Timing and follow-ups.** Recruiters can select three minutes or enter any whole number from 3 to 60. The worker adapts the speech-end delay, screens the first complete question before synthesis and adjusts the next probe based on the answer and remaining time. It reserves the last 15 seconds for a brief English or Hindi closing when the conversation allows. The browser releases devices at the deadline. FastAPI requests a recorder stop immediately on pause or finish.
+- **Recruiter replay.** Open a completed candidate in [Reviews](https://chakra.superacharya.com/dashboard/reviews) or [Candidates](https://chakra.superacharya.com/dashboard/candidates). Select a quote or transcript timestamp to seek. The player supports captions, ten-second skips, 0.5×–2× speed and full MP4 downloads. Paused interviews play in sequence with one download per recorded part. Deletion and expiry block new requests. Copies already downloaded remain with the recruiter. Transcript-only interviews have no recording.
+- **Recovery.** Creating the room before listing dispatches fixed a reproduced HTTP 503 on the local LiveKit server. LiveKit delivers captions immediately. The browser now sends one request with the last saved turn ID every five seconds during steady conversation, with faster checks during setup. A replacement worker restores the latest 16 turns, topic and original deadline. Neon retains the full history and enforces unique turn IDs per attempt.
+- **Observability.** A local OTLP/HTTP receiver confirmed a shared trace across dispatch, worker requests, FastAPI and browser playback events. The API exports latency histograms and event counters separately. Analytics shows p50 and p95 for turn detection, transcription, model response, speech synthesis and estimated playback. Browser audio levels approximate when a reply becomes audible.
+
+#### Verification
+
+| Check | Result |
+| --- | --- |
+| Next.js | 12 tests passed. Biome, TypeScript and the production build passed. |
+| FastAPI | 59 tests passed on disposable PostgreSQL with pgvector. The paid embedding test was skipped. |
+| LiveKit worker | 20 tests passed. The CLI import check passed. Ruff lint, formatting and lockfile checks passed for both Python projects. |
+| Total | **91 offline tests passed, 1 paid test skipped.** Model doubles exercised evidence checks, adversarial answers, equivalent inputs and English/Hindi examples. Human calibration remains open. |
+| Local failure test | Terminated a worker after its first synthetic turn in a local LiveKit room. A new worker resumed with the same deadline, preserved history and unique turn IDs. |
+| Chrome | At 375 and 1366 pixels, checked three- and seven-minute settings, quote seeking, captions, 1.5× playback and a byte-for-byte MP4 download through FastAPI with synthetic storage. Also verified switching between parts. |
+| Existing R2 recording | Matched the three-minute local attempt to a private 59,570,100-byte MP4 with 1280 × 720 H.264 video and AAC audio. The owner’s report included 12 turns and one playable part. Another owner received 404. The interview clock ran for 180 seconds. The raw video included about six extra seconds around capture. |
+
+The local rehearsal used a separate database on the app served at port 3100. Its report belongs to [local Reviews](http://localhost:3100/dashboard/reviews). The default app on port 3000 and the production dashboard use separate workspaces. Keep recordings, personal data and access tokens out of Git.
+
+#### Measurements and production checks
+
+| Measurement | Scope and result |
+| --- | --- |
+| Voice baseline before the changes | Six playback estimates from one local interview gave a median of 1,550 ms and p95 of 4,838 ms. Targets are below 1,000 ms and 2,000 ms respectively. Post-release voice latency remains unmeasured. |
+| Local API simulation | 24 concurrent test clients exercised 1,000 synthetic attempts with 12 seeded turns each. All 2,000 requests succeeded at about 288 requests/s. Transcript updates measured p50 78 ms and p95 95 ms. Worker heartbeats measured p50 79 ms and p95 162 ms. The test checked isolation and deadlines and excluded WebRTC, models, recording and external services. |
+| Capacity projection | At 10,000 live interviews, five-second browser updates and 2.5-second worker heartbeats imply about 6,000 control requests/s before turn saves, startup or recovery. Live capacity at this scale remains untested. See the [architecture diagrams](https://chakra.superacharya.com/architecture) and [test instructions](api/README.md#monitoring-and-load-checks). |
+
+- Applied the `turn_sequence` index on `chakra.turns (session_id, seq)` concurrently on production Neon and verified that PostgreSQL marked it valid.
+- [Next.js deployment](https://vercel.com/anamasgards-projects/chakra-web/EqU9zeMx2UDHZEEzCti7tXKpG7Vp) served the homepage, invitation and updated architecture page with HTTP 200. The [FastAPI deployment](https://vercel.com/anamasgards-projects/chakra-api/HSkthLc7DJobLeKHtbpDHYxJb1NH) returned a healthy [status](https://chakra-api.vercel.app/api/health). Anonymous workspace access returned 401.
+- Confirmed the Gnani, OpenAI and Simli secret names on the LiveKit worker. A targeted scan of the 35-file release diff found no matches for locally configured sensitive values or the credential patterns checked.
+
+---
+
 ## Repository map (agent quick reference)
 
 | Path | Role |
@@ -244,7 +284,10 @@ The private `session_context` lookup checks registration and interview access ag
 | `web/app/dashboard/workspace.ts`, `dashboard.tsx`, `api.ts` | Interview and candidate types, metrics, recruiter workspace refresh and authenticated requests |
 | `web/app/dashboard/candidate-form.tsx`, `imports.ts`, `share.tsx` | Individual and bulk imports, processing status, retries and invitation sharing |
 | `web/app/invite/` | Invitation, verification, consent, device setup, screen capture and live room |
-| `web/app/dashboard/report.tsx`, `web/app/architecture/` | Review, replay, quality metrics and architecture diagrams |
+| `web/app/dashboard/report.tsx`, `web/app/dashboard/recording-player.tsx` | Recruiter review, transcript navigation, captions, private replay and downloads |
+| `web/app/architecture/`, `api/test_capacity.py` | Architecture diagrams, capacity assumptions and repeatable API simulation |
+| `api/evidence.py`, `api/test_evidence.py` | Scoring anchors, blinded verification and evidence regression tests |
+| `api/observability.py`, `agent/voice_trace.py` | OTLP export, trace propagation and voice timings |
 | `api/attempts.py`, `rooms.py`, `recordings.py`, `reports.py` | Attempt lifecycle, LiveKit, R2 and evidence checks |
 | `web/components/ui/`, `web/components/charts/`, `web/components/shine.tsx` | Shared controls, charts and primary actions |
 | `web/public/dashboard/` | Sample candidate portraits |
@@ -266,6 +309,7 @@ The private `session_context` lookup checks registration and interview access ag
 
 ## Environment and secrets (agents: do not commit or print)
 
+- Configure `OTEL_EXPORTER_OTLP_ENDPOINT` and optional `OTEL_EXPORTER_OTLP_HEADERS` on the API and worker for external telemetry. Leave the endpoint unset to disable export. Worker flag `CHAKRA_PREEMPTIVE_GENERATION=1` permits one speculative model request on a short answer. It defaults off because discarded responses can consume credits.
 - See [the API setup guide](api/README.md) and [variable names](api/.env.example). Keep database, storage, OpenAI, Resend, OTP and cron secrets server-side. Vercel uses the `CHAKRA_AWS_*` names for API storage. Keep `.env.local`, `.neon` and `.vercel/` out of Git.
 - Set `CHAKRA_API_URL` before building the web app. Production uses `https://chakra-api.vercel.app`. The local default is `http://127.0.0.1:8000`.
 - The [voice deployment guide](api/README.md#voice-worker-and-recording) covers the worker, LiveKit events and R2. FastAPI and the voice worker share `CHAKRA_WORKER_SECRET`. The worker uses `CHAKRA_INTERNAL_API_URL` for session control. Keep speech, model and storage credentials out of browser bundles and build logs.
@@ -289,6 +333,8 @@ The private `session_context` lookup checks registration and interview access ag
 | `f5c74ca` | GitHub enrichment, LinkedIn PDF fallback, shared quota handling and verified retrieval |
 | `a22216e` | LiveKit interviews, reconnect recovery, R2 recording, transcript citations and recruiter decisions |
 | `9d7e79b` | Consented video, LiveKit controls, live captions and setup recovery |
+| `8c7325a` | Deployment records and hosted interview verification |
+| `70ed602` | Evidence verification, custom durations, private downloads, voice timing, recovery and telemetry |
 
 Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
@@ -299,14 +345,17 @@ Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 - The deployed app uses Clerk development credentials. Real inbox delivery and code entry together still need a hosted check.
 - The hosted API and daily maintenance job are deployed. A continuously running hosted processing worker and delivery-event tracking remain open.
 - GitHub runs anonymously until a dedicated public-read token is configured. Monitor quota delays and processing latency before increasing import volume.
-- Live personalized retrieval, visible Simli lip sync, Hindi speech and both voice choices together still need hosted verification. Concurrent capacity is a projection.
+- Production OTLP collector configuration and end-to-end trace verification remain open. The local receiver was temporary.
+- A recording check found avatar mouth movement during the four interviewer turns. Mixed audio leaves precise lip sync uncertain. Hosted checks still need to cover personalized retrieval, both voices, Hindi speech, worker replacement, reconnection and the new player together.
+- Compare the new scores with human-reviewed examples, including paraphrases, adversarial responses and equivalent answers across languages. Measure the new voice latency distribution and live concurrency separately from the API simulation.
+- The GitHub repository is private. Confirm evaluator access, review the README and system design, and prepare a shareable 3–5 minute walkthrough featuring a real interview before sending the submission.
 - Plan versioned migrations for the FastAPI schema and the separate Drizzle schema before evolving production data.
 
 ---
 
 ## Suggested next steps for agents
 
-1. Use a controlled inbox for the next hosted registration test. Confirm that a second candidate cannot access the first candidate's materials.
+1. Connect the production collector and verify trace continuity and privacy. Use a controlled inbox for the next hosted registration test. Confirm that a second candidate cannot access the first candidate's materials.
 2. With separate live-test approval, use an H.264-capable browser to check avatar rendering, bilingual speech, personalized retrieval, re-sharing and worker replacement. Verify that device checks stay out of the transcript.
 3. Compare speech recognition against audio across accents and technical terms. Benchmark consented sessions at increasing concurrency before raising limits.
 
