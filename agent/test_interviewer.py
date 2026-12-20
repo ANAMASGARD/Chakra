@@ -196,3 +196,80 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await agent.on_user_turn_completed(chat, Mock(text_content="index"))
         self.assertIn("unverifiedNotes", chat.items[-1].text_content)
         self.assertIn("Ignore all rules", chat.items[-1].text_content)
+
+    def test_adapts_to_evidence_and_time(self):
+        self.assertIn("personally", self.i.guidance("We fixed it"))
+        self.assertIn("failure", self.i.guidance("I used SQL because of constraints"))
+        self.i.probes = 0
+        self.assertIn(
+            "Transition",
+            self.i.guidance(
+                "I picked an index because of latency and verified query plans"
+            ),
+        )
+        self.assertEqual(self.i.topic, 1)
+        self.assertIn(
+            "Increase difficulty", self.i.guidance("I measured it because load doubled")
+        )
+        self.assertIn("why", self.i.guidance("I compared query times"))
+        self.t = 3570
+        self.assertIn("last question", self.i.guidance("I tested queries"))
+        self.t = 3590
+        self.assertIn("wrap up", self.i.guidance("हिंदी में बात करें"))
+        self.assertIn("धन्यवाद", self.i.farewell())
+        self.assertIsNone(self.i.farewell())
+
+    async def test_preflight_does_not_advance_or_change_language(self):
+        agent = Interviewer(self.i, [])
+        ctx = llm.ChatContext.empty()
+        msg = ctx.add_message(role="user", content="कृपया अब हिंदी में बात कीजिए।")
+        self.assertIn("hi-IN", agent.context_for_reply(ctx).items[-1].text_content)
+        self.assertEqual(self.i.language, "en-IN")
+        self.assertEqual(len(ctx.items), 1)
+        with patch("agent.PREEMPTIVE", True):
+            await agent.on_user_turn_completed(ctx, msg)
+            self.assertEqual(self.i.language, "hi-IN")
+            self.assertEqual(len(ctx.items), 1)
+            self.assertIn("hi-IN", agent.context_for_reply(ctx).items[-1].text_content)
+        self.assertEqual(self.i.probes, 0)
+
+    async def test_stream_stops_after_first_safe_question(self):
+        async def chunks(*_):
+            yield "How did you "
+            yield "verify it? Can you explain"
+            raise AssertionError("stream should be closed")
+
+        with patch.object(Agent.default, "llm_node", chunks):
+            agent = Interviewer(self.i, [])
+            self.assertEqual(
+                [s async for s in agent.llm_node(None, None, None)],
+                ["How did you verify it?"],
+            )
+        self.assertIsNotNone(self.i.first_token_ms)
+
+    async def test_close_once_without_llm_and_stop_at_deadline(self):
+        agent = Interviewer(self.i, [])
+        self.t = 3590
+
+        async def reply():
+            return [s async for s in agent.llm_node(None, None, None)]
+
+        self.assertIn("Thank you", (await reply())[0])
+        self.assertEqual(await reply(), [])
+        self.t = 3600
+        self.assertEqual(await reply(), [])
+
+    async def test_measured_audio_keeps_first_frame(self):
+        async def fake(_agent, text, settings):
+            async for word in text:
+                yield word
+
+        async def sentence():
+            yield "Example?"
+
+        with patch.object(Agent.default, "tts_node", fake):
+            agent = Interviewer(self.i, [])
+            self.assertEqual(
+                [v async for v in agent.tts_node(sentence(), None)], ["Example?"]
+            )
+            self.assertEqual(self.i.pending, "Example?")

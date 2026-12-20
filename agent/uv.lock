@@ -15,6 +15,8 @@ dependencies = [
     { name = "aiohttp" },
     { name = "livekit-agents", extra = ["gnani", "openai", "silero", "simli"] },
     { name = "openai" },
+    { name = "opentelemetry-exporter-otlp-proto-http" },
+    { name = "opentelemetry-sdk" },
     { name = "python-dotenv" },
 ]
 
@@ -23,6 +25,8 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.10" },
     { name = "livekit-agents", extras = ["gnani", "openai", "silero", "simli"], specifier = "~=1.8" },
     { name = "openai", specifier = ">=3.73.0" },
+    { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.45.3" },
+    { name = "opentelemetry-sdk", specifier = ">=1.45.3" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
 ]
 

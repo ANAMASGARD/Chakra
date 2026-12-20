@@ -71,7 +71,7 @@ class Setup(Model):
     id: UUID
     role: str = Field(min_length=1, max_length=80, pattern=r"^[^\r\n]+$")
     mode: Literal["general", "personalized"]
-    duration: Literal[15, 20, 30, 45, 60]
+    duration: int = Field(ge=3, le=60, strict=True)
     rubric: str = Field(max_length=15000)
     context: str = Field(default="", max_length=2000)
     template: str = Field(default="", max_length=30000)

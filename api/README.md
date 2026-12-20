@@ -13,7 +13,7 @@ For deployment, set `WEB_ORIGIN` to the public HTTPS frontend URL with no traili
 
 ## Recruiter demo
 
-Choose **General** to paste the shared test and rubric. Anyone with the active link can submit their name and verify their email. For **Personalized**, add the candidate name, email and résumé PDF. Optionally include GitHub, a LinkedIn profile URL and a profile PDF. Confirm authorization before processing. Sharing unlocks independently for each résumé. Copy the link, open WhatsApp, or send a real invitation through Resend.
+Set a duration of 3–60 whole minutes, then enter one observable criterion per line. For a short screen, use a focused criterion such as “SQL indexing — justify index order and verify the plan.” Choose **General** to paste the shared test and rubric. Anyone with the active link can submit their name and verify their email. For **Personalized**, add the candidate name, email and résumé PDF. Optionally include GitHub, a LinkedIn profile URL and a profile PDF. Confirm authorization before processing. Sharing unlocks independently for each résumé. Copy the link, open WhatsApp, or send a real invitation through Resend.
 
 For **Bulk import**, export form responses as UTF-8 CSV. Map the columns and review the preview. [Example CSV](../web/public/interview-candidates.csv) uses filenames. Select the matching PDFs after importing. File columns also accept shared Google Drive and OneDrive or SharePoint links that allow direct PDF downloads. Restricted or image-only documents need a local text PDF. No cloud account credentials are requested. The importer accepts up to 100 people, 1 MB per CSV and 4 MB and 30 pages per PDF.
 
@@ -41,7 +41,7 @@ The role, test and rubric belong to the interview. Each candidate owns separate 
 
 The function returns `None` for an invalid or revoked session. General sessions have empty background and skip embedding. Personalized sessions return `retrieval` set to `ready` with up to five distinct passages ordered by cosine similarity, or `unavailable` with empty background during an embedding outage. Each result includes `kind`, `content`, `provenance` and `similarity`. Similarity is relative to the query. It does not establish truth or relevance. Treat missing context as unknown. The one-hour registration cookie authorizes handoff. A separate 90-minute HTTP-only cookie authorizes the attempt.
 
-With an OpenTelemetry metrics provider configured, the `chakra.memory` meter emits `source.duration`, `embedding.duration` and `retrieval.duration` under the `chakra.memory.` prefix in seconds. Retrieval includes query embedding. Source duration covers a single attempt after claiming the job. These instruments do not configure an exporter.
+With an OpenTelemetry metrics provider configured, the `chakra.memory` meter emits `source.duration`, `embedding.duration` and `retrieval.duration` under the `chakra.memory.` prefix in seconds. Retrieval includes query embedding. Source duration covers a single attempt after claiming the job. The API exports them with the optional OTLP configuration below.
 
 Archive invalidates links immediately. The worker purges personalization data 30 days after archive. A restore before expiry cancels the deadline. Original contact records remain. Deleting files in the app does not alter old backups, provider retention or separate database branches.
 
@@ -60,9 +60,25 @@ Camera and fullscreen checks can be waived by the recruiter before the attempt. 
 
 The server starts the original timer only when the client and worker are ready and any requested recorder is active. Losing a required device, screen or tab pauses the conversation. The clock continues. Once the candidate rejoins, a new media segment can start. Each worker holds a renewable 15-second lease. Recruiter pause blocks new starts. Archive revokes existing attempts.
 
-Only completed candidate turns may support a score. The API matches every quote against a turn and supplies its timestamp. Review the audio when available, especially for technical vocabulary. The recruiter owns the final decision. Session flags and background material never enter the evaluator. A failed paid assessment needs a manual retry.
+### Scoring and private replay
 
-Replay uses an owner-authorized short-lived cookie and ranged reads. Playback access ends immediately on deletion or 30 days after completion. Maintenance retries R2 deletion and checks for remaining objects. Transcripts and reports are purged 30 days after archive, after any pending recording deletion. The daily cron is a safety net. Use the continuous processing worker for prompt reconciliation. The `chakra.voice` meter needs an exporter for external telemetry. Recruiter analytics use persisted events and estimate speech-end to playback from browser audio levels.
+Only completed candidate turns can support a grade. The first model pass proposes levels against [five scoring anchors](evidence.py). FastAPI checks the speaker, completion, exact quote and turn timestamp. A second request to the same model independently grades all cited criteria in one batch. It receives the quotes, the surrounding answers for context and the criteria. The first score and rationale are withheld. A score of four needs separate verbatim support for the approach and its justification. A five also needs an edge case and a way to validate the outcome. Disagreement or weak support leaves a criterion unscored and suppresses the overall average. No second request is made when nothing is scored. Each scored report can therefore incur two model requests. A provider failure requires manual retry.
+
+No candidate profile, device events or recording enters the grading request. Spoken answers can still contain personal information. Offline tests verify input selection and decision rules using model doubles. Compare outputs against human-reviewed answers and matched English and Hindi examples before drawing conclusions about fairness or accuracy. Previous reports retain their original scores and are marked in the UI. A recruiter makes the final decision.
+
+In **Reviews** or **Candidates**, open a completed interview to play or download its recording. Click a quote or transcript timestamp to seek. After a pause the player chains the saved MP4 parts and offers each part as a separate download. Capture setup and shutdown may add a few seconds to the raw file. Timestamps account for when each segment actually started. Transcript-only interviews have no media.
+
+The API checks ownership and issues an HTTP-only cookie scoped to a single attempt for five minutes. Each new stream or range request checks access and expiry again. Deletion blocks new requests immediately. A download already in progress can finish and downloaded copies are outside server retention. Maintenance retries R2 deletion after 30 days or an earlier deletion request. The daily cron is a safety net. Run the processing worker for prompt reconciliation.
+
+### Monitoring and load checks
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` on the API and agent to the base URL of an OTLP/HTTP collector. For a local collector listening on port 4318, use `http://127.0.0.1:4318`. Set `OTEL_EXPORTER_OTLP_HEADERS` in server secrets if required. Leave the endpoint unset to disable external export. The API emits metrics and traces. The worker emits explicit spans under `chakra-agent`, including the model stream, first audio frame and final transcription when a speech boundary is available. The API uses route templates and propagates the attempt trace through dispatch and worker HTTP requests. The browser reports audio timing estimates to FastAPI. No collector credentials are sent to the browser.
+
+Use `chakra.voice.latency` (milliseconds) by stage and `chakra.voice.events` by event. Compare first model token with the screened question, then check synthesis and browser estimates. Analytics computes p50 and p95 from the owning recruiter's events. Treat 1,000 ms median and 2,000 ms p95 playback as targets. Browser level detection does not measure physical loudspeaker output.
+
+The worker checks the first complete question before synthesis. Set `CHAKRA_PREEMPTIVE_GENERATION=1` on the worker to allow one speculative model request on short answers. This can use extra credits. Synthesis waits for a confirmed turn. Without the flag, both generation and synthesis wait.
+
+Run `CHAKRA_LOAD_SESSIONS=1000 uv run --locked python -m pytest -q -s test_capacity.py` with a disposable `TEST_DATABASE_URL`. The simulation seeds 12 turns per attempt, sends a cursor update and heartbeat through FastAPI, and checks response isolation and deadline consistency with up to 24 concurrent test clients. It excludes real media and external services. Apply the `turn_sequence` index in [schema.sql](schema.sql) when upgrading. The HTTP API should be upgraded before the worker and browser.
 
 ## Verify
 

@@ -12,6 +12,7 @@ import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ShineButton } from "@/components/shine";
 import { Button } from "@/components/ui/button";
+import { mergeTurns } from "./captions";
 import type { Framing } from "./framing";
 import s from "./interview.module.css";
 import type { Invite } from "./page";
@@ -58,6 +59,7 @@ export default function Interview({
   const [devices] = useState(() => new Devices());
   const [client] = useState(tabId);
   const [attempt, setAttempt] = useState(resume);
+  const cursor = useRef(resume?.turns.at(-1)?.id ?? "");
   const endKey = `chakra-end-${attempt?.id}`;
   const [phase, setPhase] = useState<
     | "consent"
@@ -108,6 +110,7 @@ export default function Interview({
         kind,
         value,
         speaker,
+        after: kind === "pulse" ? cursor.current : undefined,
       }),
     [client],
   );
@@ -185,40 +188,48 @@ export default function Interview({
       fetching = false;
     let failure = 0;
     let missingDisplay = 0;
+    let timer: number;
     const poll = async () => {
       if (fetching) return;
       fetching = true;
+      let delay = 1000;
       try {
-        const state = await send("pulse");
+        const data = await send("pulse");
         if (disposed || guard.current) return;
-        if (state.state === "finished") {
+        if (data.state === "finished") {
           devices.close();
           setPhase("done");
           return;
         }
-        if (state.capture === "failed") {
+        if (data.capture === "failed") {
           pause("devices");
           setError(
             "Recording failed. End this attempt or contact the recruiter.",
           );
           return;
         }
-        const data = await action("current");
-        if (!disposed && !guard.current) {
-          const mic = devices.mic;
-          if (mic && !mic.isMuted)
-            mic.mediaStreamTrack.enabled =
-              data.state === "running" &&
-              data.agentReady &&
-              (!devices.voiceOnlyRequested ||
-                (data.output === "voice" && !data.avatarAllowed));
-          setAttempt(data);
-        }
+
+        const mic = devices.mic;
+        if (mic && !mic.isMuted)
+          mic.mediaStreamTrack.enabled =
+            data.state === "running" &&
+            data.agentReady &&
+            (!devices.voiceOnlyRequested ||
+              (data.output === "voice" && !data.avatarAllowed));
+        cursor.current = data.turns.at(-1)?.id ?? cursor.current;
+        setAttempt((prev) => ({
+          ...data,
+          turns: mergeTurns(prev?.turns ?? [], data.turns),
+        }));
+        // Room messages carry live captions. HTTP only repairs gaps and
+        // renews liveness. Poll faster while negotiating a new audio route.
+        delay = data.state === "running" && data.agentReady ? 5000 : 850;
         failure = 0;
       } catch {
         if (++failure >= 3 && !disposed) pause("disconnect");
       } finally {
         fetching = false;
+        if (!disposed && !guard.current) timer = window.setTimeout(poll, delay);
       }
     };
     const safety = window.setInterval(() => {
@@ -238,7 +249,7 @@ export default function Interview({
       }
     }, 400);
     void poll();
-    const timer = setInterval(poll, 2300);
+
     const visibility = () => {
       if (document.hidden) pause("hidden");
     };
@@ -246,16 +257,17 @@ export default function Interview({
     return () => {
       disposed = true;
       clearInterval(safety);
-      clearInterval(timer);
+      clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibility);
     };
   }, [phase, devices, pause, send, waivers, mode]);
-  const away = phase !== "done" && phase !== "live" && phase !== "ending";
+  const active = phase !== "done" && phase !== "ending";
   useEffect(() => {
-    if (!attempt?.deadline || !away) return;
+    if (!attempt?.deadline || !active) return;
     const ms = Date.parse(attempt.deadline) - Date.parse(attempt.serverTime);
     const timer = setTimeout(
       () => {
+        guard.current = true;
         devices.close();
         setPhase("done");
         void send("pulse").catch(() => {});
@@ -263,7 +275,7 @@ export default function Interview({
       Math.max(0, ms),
     );
     return () => clearTimeout(timer);
-  }, [attempt?.deadline, attempt?.serverTime, away, devices, send]);
+  }, [attempt?.deadline, attempt?.serverTime, active, devices, send]);
   async function end(withdraw = false) {
     if (
       !window.confirm(
@@ -570,10 +582,10 @@ export default function Interview({
               ))}
             </fieldset>
             <small>
-              Recordings expire 30 days after the interview. Transcripts and
-              reports expire 30 days after archive. You can withdraw during the
-              call to stop capture. Previously saved evidence follows these
-              retention periods.
+              If you choose recording, your recruiter can play and download it.
+              Chakra deletes recordings after 30 days. Downloaded copies may
+              remain with your recruiter. Transcripts and reports expire 30 days
+              after archive. You can withdraw during the call to stop capture.
             </small>
             <label>
               <input

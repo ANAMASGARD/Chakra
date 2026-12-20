@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS turns (
   content text NOT NULL, start_ms integer NOT NULL, end_ms integer NOT NULL,
   complete boolean NOT NULL, PRIMARY KEY(session_id,turn_id)
 );
+CREATE INDEX IF NOT EXISTS turn_sequence ON turns (session_id,seq);
 CREATE TABLE IF NOT EXISTS attempt_events (
   session_id uuid NOT NULL REFERENCES attempts ON DELETE CASCADE,
   event_id text NOT NULL, kind text NOT NULL, value integer,

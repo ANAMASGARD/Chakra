@@ -12,6 +12,7 @@ from opentelemetry import metrics
 from psycopg.types.json import Jsonb
 from pydantic import Field, StrictBool
 
+import observability
 import processing
 import recordings
 import reports
@@ -116,10 +117,14 @@ def avatar_allowed(a):
 
 
 def state(db, a):
-    rec = db.execute(
-        """SELECT state FROM recording_segments WHERE session_id=%s ORDER BY created_at DESC LIMIT 1""",
-        (a["id"],),
-    ).fetchone()
+    rec = (
+        None
+        if a["recording"] == "none"
+        else db.execute(
+            """SELECT state FROM recording_segments WHERE session_id=%s ORDER BY created_at DESC LIMIT 1""",
+            (a["id"],),
+        ).fetchone()
+    )
     return {
         "id": a["id"],
         "interviewer": a["snapshot"]["interviewer"]
@@ -208,7 +213,10 @@ def start(body: Start, request: Request, response: Response):
         }
         snapshot["waivers"] = {k: reg[k] for k in ("camera", "fullscreen")}
         snapshot.update(
-            policy=body.policy, interviewer=body.interviewer, avatar=body.avatar
+            traceparent=observability.traceparent(),
+            policy=body.policy,
+            interviewer=body.interviewer,
+            avatar=body.avatar,
         )
         a = db.execute(
             """INSERT INTO attempts(candidate_id,invitation,snapshot,client_id,recording)
@@ -304,9 +312,10 @@ def live(a):
     return not a["ended_at"] and (not a["deadline"] or a["deadline"] > now())
 
 
-def dispatch(session, replace):
+def dispatch(session, replace, parent):
     try:
-        rooms.dispatch(session, replace)
+        with observability.span("voice.dispatch", parent):
+            rooms.dispatch(session, replace)
     except rooms.PROVIDER_ERRORS:
         with transaction() as db:
             db.execute(
@@ -340,7 +349,7 @@ def join(body: Client, request: Request, tasks: BackgroundTasks):
             (body.client, a["id"]),
         )
     if launch:
-        dispatch(a["id"], bool(a["lease"]))
+        dispatch(a["id"], bool(a["lease"]), a["snapshot"].get("traceparent"))
     return rooms.grant(a["id"], a["recording"])
 
 
@@ -354,16 +363,23 @@ def reserve_dispatch(db, a):
 
 
 def event(db, session, eid, kind, value=None):
+    count = 1
+    if kind in ("interrupted", "false_interruption"):
+        count = value or 1
+        value = None
     saved = db.execute(
         """INSERT INTO attempt_events(session_id,event_id,kind,value)
        VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING kind""",
         (session, eid, kind, value),
     ).fetchone()
     if saved:
-        if value is not None:
+        if (
+            kind in {"endpoint", "stt", "llm", "tts", "playback", "first_token"}
+            and value is not None
+        ):
             latency.record(value, {"stage": kind})
         else:
-            events.add(1, {"event": kind})
+            events.add(count, {"event": kind})
     return bool(saved)
 
 
@@ -377,7 +393,7 @@ def pause(db, session):
 
 def finish(db, session, reason):
     a = db.execute(
-        """UPDATE attempts SET state='finished',ready=false,ended_at=now(),reason=%s,
+        """UPDATE attempts SET state='finished',ready=false,ended_at=least(now(),deadline),reason=%s,
         lease_until=NULL WHERE id=%s AND ended_at IS NULL RETURNING started_at,snapshot->>'policy' AS policy""",
         (reason, session),
     ).fetchone()
@@ -385,7 +401,7 @@ def finish(db, session, reason):
         return False
     recordings.stop(db, session)
     db.execute(
-        "UPDATE recordings SET expires_at=now()+interval '30 days' WHERE session_id=%s",
+        "UPDATE recordings SET expires_at=a.ended_at+interval '30 days' FROM attempts a WHERE recordings.session_id=a.id AND a.id=%s",
         (session,),
     )
     if a["started_at"] and reason not in ("revoked", "withdrawn"):
@@ -422,6 +438,7 @@ class Signal(Client):
         "voice_only",
     ]
     value: int | None = Field(default=None, ge=0, le=60000)
+    after: str | None = Field(default=None, max_length=150)
     waitForAudio: StrictBool = False
     speaker: str | None = Field(default=None, max_length=180)
 
@@ -444,6 +461,18 @@ def signal(body: Signal, request: Request, tasks: BackgroundTasks):
                 body.kind,
                 body.value if body.kind == "playback" else None,
             ):
+                if body.kind in (
+                    "playback",
+                    "reconnect",
+                    "disconnect",
+                    "pause",
+                    "screen",
+                ):
+                    with observability.span(
+                        "browser." + body.kind, a["snapshot"].get("traceparent")
+                    ) as span:
+                        if body.kind == "playback" and body.value is not None:
+                            span.set_attribute("playback.estimated_ms", body.value)
                 if body.kind == "ready":
                     db.execute(
                         "UPDATE attempts SET ready=true,checkpoint=checkpoint || %s WHERE id=%s",
@@ -499,11 +528,23 @@ def signal(body: Signal, request: Request, tasks: BackgroundTasks):
                         """UPDATE attempts SET checkpoint=checkpoint || %s WHERE id=%s""",
                         (Jsonb({"repeat": str(body.id)}), sid),
                     )
-            if body.kind == "pulse" and a["ready"] and reserve_dispatch(db, a):
-                tasks.add_task(dispatch, sid, True)
-        return state(
-            db, db.execute("SELECT * FROM attempts WHERE id=%s", (sid,)).fetchone()
+            if (
+                body.kind == "pulse"
+                and a["ready"]
+                and (not a["lease_until"] or a["lease_until"] < now())
+                and reserve_dispatch(db, a)
+            ):
+                tasks.add_task(dispatch, sid, True, a["snapshot"].get("traceparent"))
+        result = state(
+            db,
+            a
+            if body.kind == "pulse" and live(a)
+            else db.execute("SELECT * FROM attempts WHERE id=%s", (sid,)).fetchone(),
         )
+        if body.kind == "pulse" and body.after is not None:
+            result["turns"] = reports.turns(db, sid, after=body.after)
+            result["candidateName"] = a["name"]
+        return result
 
 
 class End(Client):
@@ -598,7 +639,7 @@ def claim(session: UUID, body: Claim, request: Request):
             "checkpoint": a["checkpoint"],
             "participant": rooms.identity(session),
             "candidateName": name,
-            "turns": reports.turns(db, session)[-16:],
+            "turns": reports.turns(db, session, recent=True),
         }
 
 
@@ -689,7 +730,15 @@ class Turn(Model):
     preference: Literal["auto", "en-IN", "hi-IN"] = "auto"
     control: bool = False
     metrics: dict[
-        Literal["endpoint", "stt", "llm", "tts", "interrupted", "false_interruption"],
+        Literal[
+            "endpoint",
+            "stt",
+            "llm",
+            "tts",
+            "first_token",
+            "interrupted",
+            "false_interruption",
+        ],
         int,
     ] = Field(default_factory=dict)
 

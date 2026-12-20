@@ -190,7 +190,8 @@ function Console({
       analyzer.getFloatTimeDomainData(sample);
       if (sample.some((v) => Math.abs(v) > 0.018)) {
         const gap = Math.round(performance.now() - last);
-        if (gap > 80 && gap < 15000) void send("playback", gap).catch(() => {});
+        if (gap > 80 && gap <= 60000)
+          void send("playback", gap).catch(() => {});
         last = 0;
       }
     }, 50);

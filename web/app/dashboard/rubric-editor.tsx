@@ -57,8 +57,9 @@ export function RubricEditor({
         Evaluation rubric
       </FieldLabel>
       <p className="mt-1 mb-4 text-muted-foreground" id="rubric-note">
-        Add skills individually or paste one per line. Each score needs a
-        timestamped quote from the interview.
+        Add one criterion per line. Describe what a good answer should
+        demonstrate, such as “SQL indexing — justify column order and test the
+        query plan.”
       </p>
       <div className="flex gap-2">
         <Input

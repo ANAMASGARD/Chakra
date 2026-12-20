@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 from livekit import api
 
+import evidence
 import processing
 import recordings
 import reports
@@ -36,12 +37,31 @@ def flow(workspace, monkeypatch):  # noqa: F811
                 "strength": "Explained tradeoffs",
                 "gap": "",
                 "rationale": "Specific example",
-                "citations": [{"turn": "t1", "quote": "compound index"}],
+                "citations": [
+                    {"turn": "t1", "quote": "compound index to avoid a table scan"}
+                ],
             }
             for s in skills
         ],
     )
-    assert client.post(BASE + "interviews", json=setup()).is_success
+    monkeypatch.setattr(
+        reports,
+        "verify_evidence",
+        lambda items: [
+            evidence.Check(
+                skill=row["skill"],
+                relevant=row["skill"] == "SQL",
+                level=4 if row["skill"] == "SQL" else None,
+                explanation="Index selection",
+                basis="compound index",
+                tradeoff="avoid a table scan",
+                failure=None,
+                test=None,
+            )
+            for row in items
+        ],
+    )
+    assert client.post(BASE + "interviews", json=setup(duration=3)).is_success
     token = client.get(BASE + "workspace").json()["interviews"][0]["token"]
     verify(client, mail, token, "demo@example.com")
     client.headers["origin"] = "http://testserver"
@@ -334,13 +354,19 @@ def test_verified_voice_to_decision(flow):
     path = BASE + f"attempts/{sid}/"
     state = c.post(worker + "heartbeat", headers=headers).json()
     assert state["state"] == "running" and state["deadline"]
+    assert state["duration"] == 3
+    with transaction() as db:
+        assert db.execute(
+            "SELECT deadline-started_at=interval '180 seconds' AS exact FROM attempts WHERE id=%s",
+            (sid,),
+        ).fetchone()["exact"]
     assert c.post(
         worker + "context", headers=headers, json={"question": "SQL"}
     ).json() == {"background": []}
     turn = {
         "id": "t1",
         "speaker": "candidate",
-        "content": "I used a compound index",
+        "content": "I used a compound index to avoid a table scan",
         "start": 10,
         "end": 20,
         "complete": True,
@@ -382,6 +408,8 @@ def test_verified_voice_to_decision(flow):
         result["state"] == "ready"
         and result["skills"][0]["citations"][0]["start"] == 10
     )
+    assert result["skills"][1]["score"] is None
+    assert result["skills"][0]["verification"] == "Index selection"
     assert not result["recording"] and len(result["turns"]) == 1
     assert (
         c.post(
@@ -526,3 +554,212 @@ def test_recording_lifecycle(flow, monkeypatch):
     assert len(deleted) == 1
     assert c.get(path + "report").json()["recording"]["status"] == "deleted"
     assert c.post("/internal/livekit/webhook", content=b"{}").status_code == 401
+
+
+def test_private_media_replay_and_full_download(flow, monkeypatch):
+    from io import BytesIO
+
+    from botocore.response import StreamingBody
+
+    client, p = flow
+    sid, _, _ = begin(client, p | {"screen": True, "webcam": True, "audio": True})
+    segment = uuid4()
+    content = b"mp4" * 2_000_000
+
+    class Store:
+        def get_object(self, *, Bucket, Key, Range=None):
+            assert Key == recordings.path(sid, segment)
+            assert Bucket == "private"
+            if Range:
+                assert Range == "bytes=100-199"
+                data = content[100:200]
+            else:
+                data = content
+            obj = {
+                "Body": StreamingBody(BytesIO(data), len(data)),
+                "ContentLength": len(data),
+            }
+            if Range:
+                obj["ContentRange"] = f"bytes 100-199/{len(content)}"
+            return obj
+
+    monkeypatch.setattr(recordings, "bucket", Store)
+    monkeypatch.setenv("R2_BUCKET", "private")
+    path = BASE + f"attempts/{sid}/"
+    uri = path + "media/" + str(segment)
+    assert client.post(path + "playback").status_code == 404
+    with transaction() as db:
+        db.execute(
+            "UPDATE attempts SET started_at=now()-interval '3 minutes', ended_at=now(), state='finished' WHERE id=%s",
+            (sid,),
+        )
+        db.execute(
+            "UPDATE recordings SET expires_at=now()+interval '30 days' WHERE session_id=%s",
+            (sid,),
+        )
+        db.execute(
+            """INSERT INTO recording_segments(session_id,id,state,started_at,ended_at)
+         VALUES (%s,%s,'complete',now()-interval '3 minutes',now())""",
+            (sid, segment),
+        )
+    result = client.get(path + "report").json()
+    assert result["recording"]["mode"] == "screen"
+    assert result["segments"][0]["id"] == str(segment)
+    assert isinstance(result["segments"][0]["start"], int)
+    assert client.get(uri + "?download=true").status_code == 401
+    assert client.post(path + "playback").is_success
+    assert client.get(path + "media/" + str(uuid4())).status_code == 404
+    ranged = client.get(uri, headers={"Range": "bytes=100-199"})
+    assert ranged.status_code == 206 and ranged.content == content[100:200]
+    assert ranged.headers["content-range"] == f"bytes 100-199/{len(content)}"
+    for bad in ["bytes=2-1", "bytes=-", "bytes=1-4,6-9"]:
+        assert client.get(uri, headers={"Range": bad}).status_code == 416
+    file = client.get(uri + "?download=true")
+    assert file.content == content and file.status_code == 200
+    assert "attachment" in file.headers["content-disposition"]
+    assert "no-store" in file.headers["cache-control"]
+    with transaction() as db:
+        db.execute("UPDATE recordings SET expires_at=now() WHERE session_id=%s", (sid,))
+    assert client.get(uri).status_code == 404
+    assert client.post(path + "playback").status_code == 404
+    with transaction() as db:
+        db.execute(
+            "UPDATE recordings SET expires_at=now()+interval '30 days',delete_requested=now() WHERE session_id=%s",
+            (sid,),
+        )
+    assert client.get(uri + "?download=true").status_code == 404
+
+
+def test_incremental_transcript_and_worker_restore(flow):
+    c, p = flow
+    sid, worker, headers = begin(c, p)
+    deadline = c.post(worker + "heartbeat", headers=headers).json()["deadline"]
+
+    def poll(cursor):
+        return c.post(
+            PUBLIC + "events",
+            json={
+                "client": p["client"],
+                "kind": "pulse",
+                "id": str(uuid4()),
+                "after": cursor,
+            },
+        ).json()
+
+    assert poll("")["turns"] == []
+    for i in range(20):
+        turn = {
+            "id": str(i),
+            "speaker": "interviewer",
+            "complete": True,
+            "content": f"Question {i}?",
+            "start": i,
+            "end": i + 1,
+            "topic": 1,
+            "probes": 1,
+        }
+        assert c.post(worker + "turns", headers=headers, json=turn).json()["saved"]
+    assert [t["id"] for t in poll("17")["turns"]] == ["18", "19"]
+    assert poll("19")["turns"] == []
+    assert len(poll("unknown")["turns"]) == 20
+    assert len(c.get(PUBLIC + "current").json()["turns"]) == 20
+    with transaction() as db:
+        db.execute(
+            "UPDATE attempts SET lease_until=now()-interval '1 second' WHERE id=%s",
+            (sid,),
+        )
+    assert not poll("19")["agentReady"]
+    new = c.post(
+        worker + "claim",
+        headers=headers,
+        json={"room": rooms.room_name(sid), "identity": "replacement"},
+    ).json()
+    assert new["deadline"] == deadline
+    assert (
+        new["checkpoint"]["topic"] == 1
+        and new["checkpoint"]["question"] == "Question 19?"
+    )
+    assert [t["id"] for t in new["turns"]] == [str(i) for i in range(4, 20)]
+    assert c.post(worker + "turns", headers=headers, json=turn).status_code == 403
+    headers["x-attempt-lease"] = new["lease"]
+    assert c.post(worker + "heartbeat", headers=headers).json()["deadline"] == deadline
+    assert not c.post(worker + "turns", headers=headers, json=turn).json()["saved"]
+    assert poll("19")["turns"] == []
+
+
+def test_telemetry_is_correlated_and_contains_no_candidate_text(flow, monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    import observability
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(observability, "tracer", provider.get_tracer("test"))
+    client, payload = flow
+    sid, worker, headers = begin(client, payload)
+    with transaction() as db:
+        parent = db.execute(
+            "select snapshot->>'traceparent' AS parent from attempts where id=%s",
+            (sid,),
+        ).fetchone()["parent"]
+    assert parent
+    headers["traceparent"] = parent
+    client.post(worker + "heartbeat", headers=headers).raise_for_status()
+    client.post(
+        PUBLIC + "events",
+        json={
+            "id": str(uuid4()),
+            "kind": "playback",
+            "client": payload["client"],
+            "value": 1720,
+        },
+    ).raise_for_status()
+    spans = exporter.get_finished_spans()
+    start = next(span for span in spans if span.name.endswith("/start"))
+    for name in [
+        "browser.playback",
+        "POST /internal/attempts/{session}/heartbeat",
+        "voice.dispatch",
+    ]:
+        span = next(span for span in spans if span.name == name)
+        assert span.context.trace_id == start.context.trace_id
+    for span in spans:
+        emitted = span.name + str(span.attributes) + str(span.events)
+        assert all(
+            s not in emitted
+            for s in [
+                sid,
+                "Tester",
+                "demo@example.com",
+                "isolated-test",
+                headers["x-attempt-lease"],
+            ]
+        )
+    provider.shutdown()
+
+
+def test_counter_events_not_in_latency(flow, monkeypatch):
+    from unittest.mock import Mock
+
+    import attempts
+
+    client, p = flow
+    sid, _, _ = begin(client, p)
+    hist = Mock()
+    counter = Mock()
+    monkeypatch.setattr(attempts, "latency", hist)
+    monkeypatch.setattr(attempts, "events", counter)
+    with transaction() as db:
+        for _ in range(2):
+            attempts.event(db, sid, "evt1", "interrupted", 1)
+            attempts.event(db, sid, "evt2", "playback", 1550)
+    hist.record.assert_called_once_with(1550, {"stage": "playback"})
+    counter.add.assert_called_once_with(1, {"event": "interrupted"})
+    data = {m["kind"]: m for m in client.get(BASE + "voice-metrics").json()}
+    assert data["interrupted"]["p50"] is None
+    assert data["playback"]["p95"] == 1550

@@ -99,7 +99,7 @@
 .duration {
   display: grid;
   width: 100%;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.4rem;
   & button {
     height: 2.65rem;

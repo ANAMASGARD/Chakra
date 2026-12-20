@@ -34,6 +34,8 @@ import { CandidatePreview, InterviewReview } from "./interview-preview";
 import { parseSkills, RubricEditor } from "./rubric-editor";
 import type { Interview, InterviewInput } from "./workspace";
 
+const durations = [3, 15, 20, 30, 45, 60];
+
 type Step = "Details" | "Rubric" | "Candidates" | "Review";
 
 export function InterviewForm({
@@ -66,7 +68,12 @@ export function InterviewForm({
       ? ["Details", "Rubric", "Candidates", "Review"]
       : ["Details", "Rubric", "Review"];
   const [role, setRole] = useState(interview?.role ?? "");
-  const [duration, setDuration] = useState(interview?.duration ?? 30);
+  const [durationText, setDurationText] = useState(
+    String(interview?.duration ?? 30),
+  );
+  const duration = Number(durationText);
+  const validDuration =
+    Number.isInteger(duration) && duration >= 3 && duration <= 60;
   const [context, setContext] = useState(interview?.context ?? "");
   const [skills, setSkills] = useState(() =>
     parseSkills(interview?.rubric ?? ""),
@@ -88,6 +95,12 @@ export function InterviewForm({
     if (!role.trim()) {
       setError("Enter the role you’re hiring for.");
       body.current?.querySelector<HTMLInputElement>("#role")?.focus();
+      return;
+    }
+    if (!validDuration) {
+      body.current
+        ?.querySelector<HTMLInputElement>("#duration")
+        ?.reportValidity();
       return;
     }
     // Include a skill the recruiter typed without pressing Add.
@@ -252,16 +265,43 @@ export function InterviewForm({
                   aria-labelledby="duration-label"
                   value={[String(duration)]}
                   onValueChange={(values) => {
-                    if (values.length) setDuration(Number(values[0]));
+                    if (values.length) setDurationText(values[0]);
                   }}
                   className={styles.duration}
                 >
-                  {[15, 20, 30, 45, 60].map((minutes) => (
+                  {durations.map((minutes) => (
                     <ToggleGroupItem key={minutes} value={String(minutes)}>
                       {minutes} min
                     </ToggleGroupItem>
                   ))}
                 </ToggleGroup>
+                <div className="flex flex-wrap items-center gap-2">
+                  <FieldLabel htmlFor="duration">Custom minutes</FieldLabel>
+                  <Input
+                    id="duration"
+                    type="number"
+                    min={3}
+                    max={60}
+                    step={1}
+                    required
+                    inputMode="numeric"
+                    value={durationText}
+                    aria-invalid={!validDuration}
+                    aria-describedby="duration-help"
+                    onChange={(e) => setDurationText(e.target.value)}
+                    className="w-20 rounded-xl text-center tabular-nums"
+                  />
+                  <small
+                    id="duration-help"
+                    className={
+                      validDuration
+                        ? "text-muted-foreground"
+                        : "text-destructive"
+                    }
+                  >
+                    3–60 whole minutes
+                  </small>
+                </div>
               </Field>
               <Field>
                 <FieldLabel htmlFor="context">
@@ -359,7 +399,10 @@ export function InterviewForm({
             </div>
           )}
           {step !== "Candidates" && (
-            <CandidatePreview role={role.trim()} duration={duration} />
+            <CandidatePreview
+              role={role.trim()}
+              duration={validDuration ? duration : null}
+            />
           )}
         </div>
         <div>

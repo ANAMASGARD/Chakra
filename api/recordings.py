@@ -13,7 +13,9 @@ import jwt
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
 from livekit import api
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 import rooms
@@ -147,6 +149,7 @@ def start(session, segment):
             (result.egress_id, segment),
         )
     update(result)
+    # A pause can win while the recorder is starting.
     reconcile(session)
 
 
@@ -232,6 +235,23 @@ def reconcile(session):
     for row in rows:
         eid = row["egress_id"]
         try:
+            # Stop immediately on a pause/finish instead of waiting on a list
+            # round trip. A subsequent webhook or reconciliation finalizes it.
+            if row["state"] == "stopping":
+                try:
+                    info = asyncio.run(
+                        rooms.call(
+                            lambda lk, eid=eid: lk.egress.stop_egress(
+                                api.StopEgressRequest(egress_id=eid)
+                            )
+                        )
+                    )
+                except rooms.PROVIDER_ERRORS:
+                    pass  # Already ended, or the previous stop was acknowledged.
+                else:
+                    update(info)
+                    if info.status in (api.EGRESS_COMPLETE, api.EGRESS_ENDING):
+                        continue
             result = asyncio.run(
                 rooms.call(
                     lambda lk, eid=eid: lk.egress.list_egress(
@@ -240,17 +260,6 @@ def reconcile(session):
                 )
             )
             for info in result.items:
-                if row["state"] == "stopping" and info.status in (
-                    api.EGRESS_STARTING,
-                    api.EGRESS_ACTIVE,
-                ):
-                    info = asyncio.run(
-                        rooms.call(
-                            lambda lk, eid=eid: lk.egress.stop_egress(
-                                api.StopEgressRequest(egress_id=eid)
-                            )
-                        )
-                    )
                 update(info)
         except rooms.PROVIDER_ERRORS:
             logging.getLogger(__name__).warning("Recording reconciliation deferred")
@@ -332,7 +341,15 @@ def delete(session: UUID, owner: Owner, tasks: BackgroundTasks):
 @router.post("/attempts/{session}/playback")
 def authorize(session: UUID, owner: Owner, response: Response):
     with transaction() as db:
-        owned(db, session, owner)
+        if (
+            not owned(db, session, owner)["ended_at"]
+            or not db.execute(
+                """SELECT 1 FROM recordings WHERE session_id=%s AND expires_at>now()
+            AND delete_requested IS NULL AND removed_at IS NULL""",
+                (session,),
+            ).fetchone()
+        ):
+            raise HTTPException(404, "Recording unavailable.")
     ticket = jwt.encode(
         {
             "owner": owner,
@@ -355,7 +372,7 @@ def authorize(session: UUID, owner: Owner, response: Response):
 
 
 @router.get("/attempts/{session}/media/{segment}")
-def media(session: UUID, segment: UUID, request: Request):
+def media(session: UUID, segment: UUID, request: Request, download: bool = False):
     try:
         owner = jwt.decode(
             request.cookies.get("chakra_play", ""),
@@ -369,26 +386,47 @@ def media(session: UUID, segment: UUID, request: Request):
         owned(db, session, owner)
         if not db.execute(
             """SELECT 1 FROM recordings r JOIN recording_segments s USING(session_id)
-          WHERE session_id=%s AND s.id=%s AND s.state='complete' AND r.expires_at>now() AND r.delete_requested IS NULL""",
+          WHERE session_id=%s AND s.id=%s AND s.state='complete' AND r.expires_at>now() AND r.delete_requested IS NULL AND r.removed_at IS NULL""",
             (session, segment),
         ).fetchone():
             raise HTTPException(404, "Recording unavailable.")
     ref = {"Bucket": os.environ["R2_BUCKET"], "Key": path(session, segment)}
-    size = bucket().head_object(**ref)["ContentLength"]
-    match = re.fullmatch(r"bytes=(\d+)-(\d*)", request.headers.get("range", "bytes=0-"))
-    if not match or int(match[1]) >= size:
-        return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
-    start = int(match[1])
-    end = min(start + 2**21 - 1, size - 1, int(match[2] or size))
-    if end < start:
-        return Response(status_code=416)
-    data = bucket().get_object(**ref, Range=f"bytes={start}-{end}")["Body"].read()
-    return Response(
-        data,
-        status_code=206,
+    # Stream from private storage. Downloads must not be truncated to a playback
+    # chunk. Forward a single validated byte range so seeking costs one R2 read.
+    requested = request.headers.get("range")
+    if requested is not None:
+        match = re.fullmatch(r"bytes=([0-9]{0,19})-([0-9]{0,19})", requested)
+        if (
+            not match
+            or not any(match.groups())
+            or (all(match.groups()) and int(match[2]) < int(match[1]))
+        ):
+            return Response(status_code=416)
+        ref["Range"] = requested
+    try:
+        obj = bucket().get_object(**ref)
+    except ClientError as exc:
+        code = exc.response["ResponseMetadata"]["HTTPStatusCode"]
+        if code in (404, 416):
+            raise HTTPException(code, "Recording or range unavailable.") from None
+        raise HTTPException(503, "Cannot read recording. Retry shortly.") from None
+    except BotoCoreError:
+        raise HTTPException(503, "Cannot read recording. Retry shortly.") from None
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(obj["ContentLength"]),
+        "Content-Disposition": f'attachment; filename="chakra-{segment}.mp4"'
+        if download
+        else "inline",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if "ContentRange" in obj:
+        headers["Content-Range"] = obj["ContentRange"]
+    stream = obj["Body"]
+    return StreamingResponse(
+        stream.iter_chunks(chunk_size=256 * 1024),
+        status_code=206 if "ContentRange" in obj else 200,
         media_type="video/mp4",
-        headers={
-            "Accept-Ranges": "bytes",
-            "Content-Range": f"bytes {start}-{end}/{size}",
-        },
+        headers=headers,
+        background=BackgroundTask(stream.close),
     )

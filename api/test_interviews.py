@@ -1001,3 +1001,17 @@ def test_shared_github_cooldown_does_not_block_documents(workspace, monkeypatch)
     finally:
         with database.transaction() as db:
             db.execute("UPDATE github_quota SET retry_at=now()")
+
+
+def test_custom_duration(workspace):
+    client, _, _ = workspace
+    for invalid in [2, 61, 3.5, "3", True]:
+        assert (
+            client.post(BASE + "interviews", json=setup(duration=invalid)).status_code
+            == 422
+        )
+    for minutes in [3, 7, 60]:
+        assert client.post(BASE + "interviews", json=setup(duration=minutes)).is_success
+    assert sorted(
+        i["duration"] for i in client.get(BASE + "workspace").json()["interviews"]
+    ) == [3, 7, 60]

@@ -8,6 +8,8 @@ from datetime import timedelta
 from aiohttp import ClientError
 from livekit import api
 
+import observability
+
 PROVIDER_ERRORS = (api.TwirpError, TimeoutError, ClientError, ValueError, KeyError)
 
 
@@ -52,6 +54,9 @@ def dispatch(session, replace=False):
 
     async def ensure(lk):
         room = room_name(session)
+        # A self-hosted ListDispatch can time out if no room owner exists yet.
+        # Provision first so an interrupted join remains safe to retry.
+        await lk.room.create_room(api.CreateRoomRequest(name=room))
         try:
             entries = await lk.agent_dispatch.list_dispatch(room)
         except api.TwirpError as exc:
@@ -67,7 +72,12 @@ def dispatch(session, replace=False):
             api.CreateAgentDispatchRequest(
                 room=room,
                 agent_name=agent_name,
-                metadata=json.dumps({"attempt": str(session)}),
+                metadata=json.dumps(
+                    {
+                        "attempt": str(session),
+                        "traceparent": observability.traceparent(),
+                    }
+                ),
             )
         )
 

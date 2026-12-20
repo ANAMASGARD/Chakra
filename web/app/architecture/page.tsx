@@ -50,7 +50,18 @@ const flows = [
       "Recruiter decision",
     ],
     description:
-      "A score must cite the candidate’s actual words. The reviewer can inspect the transcript, play the corresponding recording or delete it. Missing evidence is marked insufficient. Appearance and device events never determine scores.",
+      "FastAPI matches candidate quotes to completed turns. A second model pass sees the excerpts and rubric without the proposed grade. Missing evidence or disagreement leaves the skill unscored. Reviewers can jump to the answer in the private recording, download it or delete it.",
+  },
+  {
+    title: "Responsiveness",
+    icon: AudioLines,
+    steps: [
+      "Worker timings",
+      "Browser playback estimate",
+      "p50 and p95 in Analytics",
+    ],
+    description:
+      "The worker reports turn detection, transcription, model and speech synthesis times. The browser estimates when a reply becomes audible from audio levels. FastAPI saves these measurements separately from grades. An optional OpenTelemetry collector receives traces and metrics without the conversation text.",
   },
 ];
 export default function Architecture() {
@@ -108,21 +119,52 @@ export default function Architecture() {
             A path to 10,000 simultaneous interviews
           </h2>
           <p>
-            This target has not been load tested. At a steady 30 minutes per
-            call, it implies about 5.6 starts per second, 10,000 recognition
-            streams and up to 10,000 simultaneous recordings.
+            With 30-minute interviews, steady traffic would mean about 5.6 new
+            sessions each second. Ten thousand ongoing sessions would require
+            10,000 transcription streams and up to 10,000 recording jobs.
           </p>
+          <ol className="grid gap-3 sm:grid-cols-3">
+            {[
+              [
+                "Admit by region",
+                "Check speech, model and recording quotas. Reserve space for reconnecting candidates.",
+              ],
+              [
+                "Scale live rooms",
+                "Send media directly through LiveKit. Add warm workers based on active rooms, memory and dispatch delay.",
+              ],
+              [
+                "Protect storage",
+                "Pool database connections. Save each turn once. Limit concurrent grading jobs and monitor queue age.",
+              ],
+            ].map(([title, copy]) => (
+              <li
+                key={title}
+                className="rounded-xl border border-white/15 bg-white/5 p-4"
+              >
+                <h3 className="mb-2 font-semibold text-blue-200">{title}</h3>
+                <p className="text-sm leading-6">{copy}</p>
+              </li>
+            ))}
+          </ol>
           <p>
-            Before increasing traffic, measure worker memory and latency by
-            region. Reserve reconnect capacity, enforce provider quotas at
-            admission, pool database connections and limit job concurrency.
-            Monitor queue age and cost per interview as load grows.
+            Room messages carry captions immediately. During a steady call the
+            browser requests new turns every five seconds and the worker renews
+            its lease every 2.5 seconds. At 10,000 calls that projects to about
+            6,000 control requests per second, before turn saves, startup and
+            recovery traffic.
           </p>
-          <p>
-            Start with simulated calls at 1, 10, 100 and 1,000 sessions. Compare
-            p50 and p95 response estimates, completion, interruptions and
-            recovery before each increase. Report live results separately.
-          </p>
+          <aside className="rounded-2xl bg-blue-950 p-5">
+            <h3 className="font-semibold text-blue-200">Local simulation</h3>
+            <p className="mt-2 text-sm leading-6">
+              A local FastAPI and PostgreSQL run used 24 concurrent test clients
+              across 1,000 synthetic sessions. All 2,000 requests succeeded. The
+              95th percentile was 95 ms for a transcript update and 162 ms for a
+              worker heartbeat. This test excluded WebRTC, speech providers,
+              video and model inference. Live capacity at 10,000 calls remains
+              unverified.
+            </p>
+          </aside>
         </section>
       </div>
     </main>

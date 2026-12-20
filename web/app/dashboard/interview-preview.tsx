@@ -39,7 +39,10 @@ function VoiceWave() {
 export function CandidatePreview({
   role,
   duration,
-}: Pick<Interview, "role" | "duration">) {
+}: {
+  role: Interview["role"];
+  duration: number | null;
+}) {
   return (
     <aside className={styles.preview} aria-label="Candidate preview">
       <div className="flex w-full items-center justify-between gap-2 text-xs font-medium">
@@ -49,14 +52,16 @@ export function CandidatePreview({
         </span>
         <span className="flex items-center gap-1.5">
           <Clock3 size={14} />
-          {duration} min
+          {duration ? `${duration} min` : "Set duration"}
         </span>
       </div>
       <VoiceWave />
       <h3>{role || "Your role title"}</h3>
       <p className="mt-2 max-w-64 text-balance">
-        Hi, I’m Chakra, your AI interviewer. We’ll spend {duration} minutes
-        talking about your experience.
+        Hi, I’m Chakra, your AI interviewer.{" "}
+        {duration
+          ? `We’ll spend ${duration} minutes talking about your experience.`
+          : "Choose a duration to preview this interview."}
       </p>
       <p className={styles.consent}>
         <ShieldCheck size={16} className="shrink-0" />

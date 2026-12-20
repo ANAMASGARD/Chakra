@@ -1,11 +1,12 @@
 "use client";
 import { useAuth } from "@clerk/nextjs";
-import { Check, Play, Trash2 } from "lucide-react";
+import { Check, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import type { Turn } from "../invite/session";
 import { useApi } from "./api";
+import { type Player, RecordingPlayer, type Segment } from "./recording-player";
 import type { Candidate } from "./workspace";
 
 function time(ms: number) {
@@ -71,7 +72,6 @@ export function Access({
   );
 }
 
-type Segment = { id: string; start: number; end: number; state: string };
 type Result = {
   state: string;
   reason: string;
@@ -79,15 +79,17 @@ type Result = {
   choice?: string;
   turns: Turn[];
   flags: { kind: string; created_at: string }[];
+  anchors?: Record<string, string>;
   skills?: {
     skill: string;
     score: number | null;
     rationale: string;
+    verification?: string;
     strength: string;
     gap: string;
     citations: { turn: string; start: number; quote: string }[];
   }[];
-  recording?: { status: string; expires_at: string };
+  recording?: { mode: "screen" | "audio"; status: string; expires_at: string };
   segments: Segment[];
 };
 export function Report({
@@ -102,9 +104,8 @@ export function Report({
   const [data, setData] = useState<Result>();
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
-  const [target, setTarget] = useState(""),
-    [selected, setSelected] = useState("");
-  const player = useRef<HTMLVideoElement>(null);
+  const [target, setTarget] = useState("");
+  const player = useRef<Player>(null);
   const path = `attempts/${id}`;
   const load = useCallback(async () => {
     try {
@@ -145,39 +146,14 @@ export function Report({
       setBusy(false);
     }
   }
-  async function play(segment: Segment, ms: number) {
-    try {
-      await api(`${path}/playback`, {});
-      const video = player.current;
-      if (!video) return;
-      setSelected(segment.id);
-      video.src = `/api/v1/${path}/media/${segment.id}`;
-      video.currentTime = Math.max(0, ms - segment.start) / 1000;
-      await video.play();
-      setError("");
-    } catch {
-      setError("Playback unavailable. Reopen the recording to refresh access.");
-    }
-  }
   function cite(turn: string, ms: number) {
     setTarget(turn);
-    document
-      .getElementById(`turn-${turn}`)
-      ?.scrollIntoView({ block: "center", behavior: "smooth" });
-    const segment = segments.find((s) => ms >= s.start && ms < s.end);
-    if (segment) void play(segment, ms);
-    else if (data?.recording?.status === "available")
-      setError("No media was saved at this timestamp.");
+    if (player.current) player.current.seek(ms);
+    else
+      document
+        .getElementById(`turn-${turn}`)
+        ?.scrollIntoView({ block: "center", behavior: "smooth" });
   }
-  useEffect(() => {
-    if (!selected) return;
-    const timer = setInterval(
-      () =>
-        void api(`${path}/playback`, {}).catch(() => player.current?.pause()),
-      240000,
-    );
-    return () => clearInterval(timer);
-  }, [api, path, selected]);
   return (
     <div className="grid gap-5 text-sm">
       {error && (
@@ -211,41 +187,23 @@ export function Report({
           )}
           {data.recording && (
             <div className="grid gap-2 rounded-2xl border p-4">
-              <h3 className="font-semibold">Private recording</h3>
+              <h3 className="font-semibold">
+                {data.recording.mode === "audio"
+                  ? "Audio recording"
+                  : "Screen recording"}{" "}
+                · Private
+              </h3>
               {data.recording.status === "available" ? (
                 <>
                   {segments.length > 0 ? (
-                    <>
-                      <video
-                        ref={player}
-                        controls
-                        playsInline
-                        controlsList="nodownload"
-                        className="max-h-80 w-full rounded-lg bg-black"
-                        onEnded={() => {
-                          const next =
-                            segments[
-                              segments.findIndex((s) => s.id === selected) + 1
-                            ];
-                          if (next) void play(next, next.start);
-                        }}
-                        aria-label="Interview recording"
-                      >
-                        <track kind="captions" />
-                      </video>
-                      <div className="flex flex-wrap gap-2">
-                        {segments.map((s, i) => (
-                          <Button
-                            variant="outline"
-                            key={s.id}
-                            onClick={() => play(s, s.start)}
-                          >
-                            <Play />
-                            Part {i + 1} · {time(Math.max(0, s.start))}
-                          </Button>
-                        ))}
-                      </div>
-                    </>
+                    <RecordingPlayer
+                      key={id}
+                      ref={player}
+                      path={path}
+                      segments={segments}
+                      turns={data.turns}
+                      audioOnly={data.recording.mode === "audio"}
+                    />
                   ) : (
                     <p>
                       {data.segments.some((s) => s.state === "failed")
@@ -268,8 +226,7 @@ export function Report({
                           )
                         )
                           void perform(async () => {
-                            player.current?.pause();
-                            setSelected("");
+                            player.current?.stop();
                             const r = await fetch(`/api/v1/${path}/recording`, {
                               method: "DELETE",
                               headers: {
@@ -295,6 +252,30 @@ export function Report({
               )}
             </div>
           )}
+          {data.skills?.some(
+            (skill) => skill.score != null && !skill.verification,
+          ) && (
+            <p className="text-muted-foreground">
+              This report predates the second evidence check. Verify each score
+              against the original answers.
+            </p>
+          )}
+          {data.anchors && (
+            <details className="rounded-xl border p-4">
+              <summary className="cursor-pointer font-semibold">
+                How scores are checked
+              </summary>
+              <p className="my-2">
+                Two model passes must agree on the level. Review the original
+                answers before deciding.
+              </p>
+              {Object.entries(data.anchors).map(([score, label]) => (
+                <p key={score} className="py-1">
+                  <b>{score}/5</b> · {label}
+                </p>
+              ))}
+            </details>
+          )}
           {data.skills?.map((v, i) => (
             <section
               className="grid gap-2 rounded-xl border p-4"
@@ -309,6 +290,11 @@ export function Report({
                 </span>
               </h3>
               <p>{v.rationale}</p>
+              {v.verification && (
+                <p>
+                  <b>Evidence check</b> · {v.verification}
+                </p>
+              )}
               {v.strength && (
                 <p>
                   <b>Strength</b> · {v.strength}
@@ -341,8 +327,19 @@ export function Report({
                   className={target === t.id ? "bg-primary/10 p-3" : "p-3"}
                 >
                   <small>
-                    {time(t.start)} ·{" "}
-                    {t.speaker === "candidate" ? "Candidate" : "Chakra AI"}
+                    {segments.length ? (
+                      <button
+                        type="button"
+                        className="font-medium text-primary hover:underline"
+                        aria-label={`Play from ${time(t.start)}`}
+                        onClick={() => cite(t.id, t.start)}
+                      >
+                        {time(t.start)}
+                      </button>
+                    ) : (
+                      time(t.start)
+                    )}{" "}
+                    · {t.speaker === "candidate" ? "Candidate" : "Chakra AI"}
                     {!t.complete && " · Interrupted"}
                   </small>
                   <p>{t.content}</p>
@@ -399,6 +396,18 @@ export function Report({
   );
 }
 
+const metricNames: Record<string, string> = {
+  endpoint: "Turn detection",
+  stt: "Final transcription",
+  first_token: "First model token",
+  llm: "First screened question",
+  tts: "First speech audio",
+  playback: "Speech end to playback (estimate)",
+  interrupted: "Interruptions",
+  false_interruption: "False interruptions",
+  reconnect: "Reconnects",
+};
+
 export function VoiceStats() {
   const api = useApi();
   const [stats, setStats] = useState<
@@ -422,10 +431,7 @@ export function VoiceStats() {
                 className="flex flex-wrap justify-between gap-2"
               >
                 <span>
-                  {v.kind === "playback"
-                    ? "Speech end to playback (estimate)"
-                    : v.kind}{" "}
-                  · {v.samples} samples
+                  {metricNames[v.kind] ?? v.kind} · {v.samples} samples
                 </span>
                 {v.p50 != null &&
                   v.p95 != null &&

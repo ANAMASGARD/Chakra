@@ -4,6 +4,9 @@ import asyncio
 import json
 import logging
 import os
+import time
+from contextlib import aclosing
+from copy import copy
 from pathlib import Path
 from uuid import UUID
 
@@ -26,9 +29,10 @@ from livekit.agents.voice.transcription import TranscriptSynchronizer
 from livekit.plugins import gnani, openai, silero
 from openai.types import Reasoning
 
+import voice_trace
 from avatar import PROFILES, InterviewAvatar, start_avatar
 from captions import Captions
-from interviewer import RULES, Interview, safe_question
+from interviewer import CLOSING, RULES, Interview, safe_question
 
 AGENT_DIR = Path(__file__).resolve().parent
 load_dotenv(AGENT_DIR / ".env.local")
@@ -40,6 +44,7 @@ if not os.getenv("SIMLI_API_KEY"):
         os.environ["SIMLI_API_KEY"] = key
 log = logging.getLogger("chakra")
 server = AgentServer(num_idle_processes=1)
+PREEMPTIVE = os.getenv("CHAKRA_PREEMPTIVE_GENERATION") == "1"
 
 
 def prewarm(proc):
@@ -50,8 +55,9 @@ server.setup_fnc = prewarm
 
 
 class Control:
-    def __init__(self, http, sid):
+    def __init__(self, http, sid, parent=None):
         self.http = http
+        self.parent = parent
         self.url = (
             os.environ["CHAKRA_INTERNAL_API_URL"].rstrip("/")
             + f"/internal/attempts/{sid}/"
@@ -59,12 +65,23 @@ class Control:
         self.headers = {"Authorization": "Bearer " + os.environ["CHAKRA_WORKER_SECRET"]}
 
     async def post(self, path, body=None):
+        with voice_trace.span("control." + path, self.parent, client=True) as span:
+            headers = self.headers.copy()
+            if span.get_span_context().is_valid:
+                voice_trace.propagation.inject(headers)
+            if path == "turns":
+                for name, value in body["metrics"].items():
+                    span.set_attribute("voice." + name, value)
+            return await self._request(path, body, headers, span)
+
+    async def _request(self, path, body, headers, span):
         async with self.http.post(
             self.url + path,
             json=body or {},
-            headers=self.headers,
+            headers=headers,
             allow_redirects=False,
         ) as response:
+            span.set_attribute("http.response.status_code", response.status)
             if path == "turns" and response.status == 409:
                 # A pause may overtake a queued turn. Never replay it on resume.
                 return {"saved": False}
@@ -85,31 +102,116 @@ class Interviewer(Agent):
                 )
         super().__init__(instructions=RULES, chat_ctx=chat)
         self.interview = interview
+        self.confirmed = None
+        self.parent = interview.setup.get("traceparent")
+
+    def context_for_reply(self, chat_ctx):
+        # Preflight must not mutate history, consume a probe or switch language.
+        ctx = chat_ctx.copy().truncate(max_items=16)
+        last = ctx.items[-1] if ctx.items else None
+        if isinstance(last, llm.ChatMessage) and last.role == "user":
+            if self.confirmed and last.id == self.confirmed[0]:
+                hint = self.confirmed[1]
+            else:
+                hint = copy(self.interview).guidance(last.text_content or "")
+            ctx.add_message(role="system", content=hint)
+        return ctx
+
+    def closing_text(self):
+        # Discarded preflight replies must never consume the farewell.
+        if PREEMPTIVE:
+            return CLOSING[self.interview.language]
+        return self.interview.farewell()
 
     async def llm_node(self, chat_ctx, tools, model_settings):
-        # Inspect the complete short question before it reaches speech or captions.
-        parts = []
-        async for chunk in Agent.default.llm_node(
-            self, chat_ctx, tools, model_settings
-        ):
-            if isinstance(chunk, str):
-                parts.append(chunk)
-            elif (
-                isinstance(chunk, llm.ChatChunk) and chunk.delta and chunk.delta.content
-            ):
-                parts.append(chunk.delta.content)
-        if self.interview.running:
-            self.interview.pending = safe_question("".join(parts), self.interview)
-            yield self.interview.pending
+        interview = self.interview
+        if not interview.running or interview.closing or not interview.remaining:
+            return
+        if interview.remaining <= 15:
+            if closing := self.closing_text():
+                yield closing
+            return
+        if PREEMPTIVE:
+            chat_ctx = self.context_for_reply(chat_ctx)
+        start = time.monotonic()
+        text = ""
+        # Release the first complete, screened question without waiting for a
+        # second sentence or tool call. Never speak an unchecked token prefix.
+        with voice_trace.span("voice.llm", self.parent) as span:
+            async with aclosing(
+                Agent.default.llm_node(self, chat_ctx, tools, model_settings)
+            ) as chunks:
+                async for chunk in chunks:
+                    delta = (
+                        chunk
+                        if isinstance(chunk, str)
+                        else (
+                            chunk.delta.content
+                            if isinstance(chunk, llm.ChatChunk) and chunk.delta
+                            else None
+                        )
+                    )
+                    if not delta:
+                        continue
+                    if not text:
+                        ms = round((time.monotonic() - start) * 1000)
+                        span.set_attribute("llm.first_token_ms", ms)
+                        if not PREEMPTIVE:
+                            interview.first_token_ms = ms
+                    text += delta
+                    if "?" in text:
+                        text = text[: text.index("?") + 1]
+                        break
+                    if len(text) > 650:
+                        break
+        if not interview.running or interview.closing or not interview.remaining:
+            return
+        if interview.remaining <= 15:
+            if closing := self.closing_text():
+                yield closing
+            return
+        question = safe_question(text, interview)
+        if not PREEMPTIVE:
+            interview.pending = question
+        yield question
+
+    async def tts_node(self, text, model_settings):
+        # LiveKit schedules synthesis only after confirming a speculative turn.
+        first_text = None
+
+        async def confirmed():
+            nonlocal first_text
+            async for phrase in text:
+                if first_text is None:
+                    first_text = time.time_ns()
+                if phrase in CLOSING.values():
+                    self.interview.closing = True
+                    self.interview.pending = ""
+                elif self.interview.running and not self.interview.closing:
+                    self.interview.pending = phrase
+                yield phrase
+
+        async with aclosing(
+            Agent.default.tts_node(self, confirmed(), model_settings)
+        ) as frames:
+            measured = False
+            async for frame in frames:
+                if not measured and first_text is not None:
+                    voice_trace.duration(
+                        "voice.tts.first_frame", self.parent, first_text
+                    )
+                    measured = True
+                yield frame
 
     async def on_user_turn_completed(self, turn_ctx, new_message):
         if not self.interview.running or not self.interview.remaining:
             raise StopResponse()
-        turn_ctx.truncate(max_items=16)
-        turn_ctx.add_message(
-            role="system",
-            content=self.interview.guidance(new_message.text_content or ""),
-        )
+        hint = self.interview.guidance(new_message.text_content or "")
+        if PREEMPTIVE:
+            self.confirmed = (new_message.id, hint)
+        else:
+            turn_ctx.truncate(max_items=16)
+            turn_ctx.add_message(role="system", content=hint)
 
 
 def voice(vad, profile, avatar_allowed):
@@ -136,14 +238,19 @@ def voice(vad, profile, avatar_allowed):
         ),
         turn_handling={
             "turn_detection": "vad",
-            "endpointing": {"min_delay": 0.6, "max_delay": 2.5},
+            "endpointing": {"mode": "dynamic", "min_delay": 0.38, "max_delay": 1.8},
             "interruption": {
                 "enabled": True,
                 "mode": "vad",
                 "min_duration": 0.45,
                 "resume_false_interruption": not avatar_allowed,
             },
-            "preemptive_generation": {"enabled": False},
+            "preemptive_generation": {
+                "enabled": PREEMPTIVE,
+                "max_retries": 1,
+                "preemptive_tts": False,
+                "max_speech_duration": 8.0,
+            },
         },
         conn_options=SessionConnectOptions(
             llm_conn_options=no_retry,
@@ -202,6 +309,7 @@ async def run(ctx, control):
     claim = await control.post(
         "claim", {"room": room.name, "identity": room.local_participant.identity}
     )
+    control.parent = claim["setup"].get("traceparent")
     control.headers["X-Attempt-Lease"] = claim["lease"]
     interview = Interview(claim)
     allowed = claim.get("avatarAllowed", False) and bool(os.getenv("SIMLI_API_KEY"))
@@ -215,9 +323,28 @@ async def run(ctx, control):
     closed = asyncio.Event()
     session.on("close", lambda _: closed.set())
 
+    @session.on("agent_false_interruption")
+    def false_interruption(_ev):
+        if interview.running:
+            interview.false_interruptions += 1
+
+    last_speech_end = None
+
+    @session.on("user_state_changed")
+    def boundary(ev):
+        nonlocal last_speech_end
+        if ev.new_state == "speaking":
+            last_speech_end = None
+        elif ev.old_state == "speaking" and interview.running:
+            last_speech_end = int((ev.speech_timestamp or ev.created_at) * 1e9)
+
     @session.on("user_input_transcribed")
     def transcribed(ev):
+        nonlocal last_speech_end
         if interview.running and ev.is_final:
+            if last_speech_end:
+                voice_trace.duration("voice.stt.final", control.parent, last_speech_end)
+                last_speech_end = None
             captions.emit({"speaker": "candidate", "content": ev.transcript[:2000]})
 
     @session.on("conversation_item_added")
@@ -336,7 +463,7 @@ async def run(ctx, control):
                 or claim["participant"] not in room.remote_participants
             ):
                 silence()
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.45 if state.get("capture") == "starting" else 1)
                 continue
             first = not interview.running
             interview.sync(state)
@@ -344,6 +471,16 @@ async def run(ctx, control):
                 break
             if first:
                 session.input.set_audio_enabled(True)
+            if interview.remaining <= 15:
+                if (
+                    session.user_state != "speaking"
+                    and session.agent_state == "listening"
+                    and not session.current_speech
+                    and interview.remaining >= 5
+                    and (closing := interview.farewell())
+                ):
+                    session.say(closing)
+            elif first:
                 if interview.pending:
                     # A cut-off avatar may have played only part of this question.
                     session.say(interview.pending)
@@ -362,7 +499,9 @@ async def run(ctx, control):
                     session.interrupt(force=True)
                     interview.pending = safe_question(interview.question, interview)
                     session.say(interview.pending)
-            await asyncio.sleep(min(1.5, interview.remaining))
+            await asyncio.sleep(
+                min(2.5 if interview.remaining > 18 else 0.75, interview.remaining)
+            )
             if interview.remaining <= 0:
                 silence()
                 await control.post("finish")
@@ -386,13 +525,14 @@ async def run(ctx, control):
 @server.rtc_session(agent_name=os.environ.get("CHAKRA_AGENT_NAME") or "chakra")
 async def entrypoint(ctx: JobContext):
     try:
-        sid = UUID(json.loads(ctx.job.metadata)["attempt"])
+        metadata = json.loads(ctx.job.metadata)
+        sid = UUID(metadata["attempt"])
         if ctx.room.name != "chakra-" + str(sid):
             return
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=6)
         ) as http:
-            await run(ctx, Control(http, sid))
+            await run(ctx, Control(http, sid, metadata.get("traceparent")))
     except (PermissionError, KeyError, ValueError, aiohttp.ClientError, TimeoutError):
         log.warning("Session closed or authorization unavailable.")
     finally:

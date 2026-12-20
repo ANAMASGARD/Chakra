@@ -181,7 +181,11 @@ export function CandidateDetails({
         </div>
       )}
       {person.attemptId && person.completedAt ? (
-        <Report id={person.attemptId} refresh={refresh} />
+        <Report
+          key={person.attemptId}
+          id={person.attemptId}
+          refresh={refresh}
+        />
       ) : (
         <>
           <p>{note(person)}</p>

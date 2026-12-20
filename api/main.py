@@ -9,10 +9,13 @@ import attempts
 import interviews
 import invitations
 import materials
+import observability
 import processing
 import recordings
 import reports
 
+# Configure after the local environment has been loaded by database.py.
+observability.tracer = observability.configure()
 app = FastAPI(title="Chakra API")
 for router in (
     interviews.router,
@@ -51,7 +54,9 @@ async def private(request: Request, call_next):
         and origin not in os.getenv("WEB_ORIGIN", "").split(",")
     ):
         return JSONResponse({"detail": "Invalid request origin."}, status_code=403)
-    response = await call_next(request)
+    with observability.request_span(request) as span:
+        response = await call_next(request)
+        span.set_attribute("http.response.status_code", response.status_code)
     response.headers["Cache-Control"] = "private, no-store"
     return response
 
