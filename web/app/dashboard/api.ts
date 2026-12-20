@@ -59,15 +59,22 @@ export async function prepare(
     rows.push(
       ...(await Promise.all(
         batch.map(
-          async ({ name, email, github, linkedin, resume, profile }) => ({
-            name,
-            email,
-            github,
-            linkedin,
-            authorized: true,
-            resume: await documentRef(api, resume),
-            profile: await documentRef(api, profile),
-          }),
+          async ({ resume, profile, name, email, github, linkedin }) => {
+            const [resumeRef, profileRef] = await Promise.all([
+              documentRef(api, resume),
+              documentRef(api, profile),
+            ]);
+            return {
+              name,
+              email,
+              github,
+              linkedin,
+              authorized: true,
+              authorizationVersion: 2,
+              resume: resumeRef,
+              profile: profileRef,
+            };
+          },
         ),
       )),
     );

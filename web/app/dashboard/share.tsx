@@ -28,6 +28,19 @@ import styles from "./dashboard.module.css";
 import type { Candidate, Interview } from "./workspace";
 import { useWorkspace } from "./workspace-context";
 
+const sourceLabels = {
+  resume: "Résumé",
+  profile: "LinkedIn PDF",
+  github: "GitHub",
+};
+
+function sourceStatus(source: NonNullable<Candidate["materials"]>[number]) {
+  if (source.state === "ready") return source.error ? "Partial" : "Ready";
+  if (source.state === "waiting") return "Waiting for API quota";
+  if (source.state === "failed") return "Unavailable";
+  return "Processing";
+}
+
 function Sharing({
   item,
   person,
@@ -149,6 +162,31 @@ function SourceIssues({
       setNotice((e as Error).message);
     }
   }
+  function uploadPdf(kind: "profile" | "resume", label: string) {
+    return (
+      <label className="text-sm font-medium underline cursor-pointer p-1 focus-within:outline">
+        {label}
+        <input
+          type="file"
+          className="sr-only"
+          accept=".pdf"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (
+              f &&
+              window.confirm(
+                "Confirm that you have permission to process this PDF with OpenAI.",
+              )
+            )
+              void retry(kind, f);
+            e.target.value = "";
+          }}
+        />
+      </label>
+    );
+  }
+  const offerProfilePdf =
+    person.linkedin && !person.materials?.some((s) => s.kind === "profile");
   return (
     <>
       {person.materials
@@ -158,43 +196,19 @@ function SourceIssues({
             className="bg-muted/70 p-3 rounded-xl grid gap-2 text-sm"
             key={s.kind}
           >
-            <strong>
-              {
-                { resume: "Résumé", github: "GitHub", profile: "LinkedIn PDF" }[
-                  s.kind
-                ]
-              }
-            </strong>
+            <strong>{sourceLabels[s.kind]}</strong>
             <p>{s.error}</p>
             <div className="flex gap-2 flex-wrap">
               <Button variant="outline" size="sm" onClick={() => retry(s.kind)}>
                 <RefreshCw />
                 Retry
               </Button>
-              {s.kind !== "github" && (
-                <label className="text-sm font-medium underline cursor-pointer p-1 focus-within:outline">
-                  Replace PDF
-                  <input
-                    type="file"
-                    className="sr-only"
-                    accept=".pdf"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (
-                        f &&
-                        window.confirm(
-                          "Confirm that you have permission to process this replacement PDF with OpenAI.",
-                        )
-                      )
-                        void retry(s.kind, f);
-                      e.target.value = "";
-                    }}
-                  />
-                </label>
-              )}
+              {(s.kind === "resume" || s.kind === "profile") &&
+                uploadPdf(s.kind, "Replace PDF")}
             </div>
           </div>
         ))}
+      {offerProfilePdf && uploadPdf("profile", "Add LinkedIn PDF")}
       {notice && <output>{notice}</output>}
     </>
   );
@@ -317,21 +331,27 @@ export function InvitePanel({
                             key={material.kind}
                             className="rounded-full bg-muted px-2.5 py-1 text-xs"
                           >
-                            {
-                              {
-                                resume: "Résumé",
-                                profile: "LinkedIn PDF",
-                                github: "GitHub",
-                              }[material.kind]
-                            }{" "}
-                            ·{" "}
-                            {material.state === "ready"
-                              ? "Ready"
-                              : material.state === "failed"
-                                ? "Unavailable"
-                                : "Processing"}
+                            {sourceLabels[material.kind]} ·{" "}
+                            {sourceStatus(material)}
                           </span>
                         ))}
+                        {person.linkedin && (
+                          <span className="rounded-full bg-muted px-2.5 py-1 text-xs">
+                            LinkedIn URL · Reference only
+                          </span>
+                        )}
+                        {person.materials.map(
+                          (s) =>
+                            s.state === "ready" &&
+                            s.error && (
+                              <p
+                                key={s.kind}
+                                className="w-full text-xs text-muted-foreground"
+                              >
+                                {s.error}
+                              </p>
+                            ),
+                        )}
                       </div>
                     ) : null}
                     <SourceIssues person={person} refresh={refresh} />

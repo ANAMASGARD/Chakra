@@ -163,7 +163,7 @@ export function problem(person: Person, list: Person[]) {
     return "Use the GitHub profile URL.";
   if (
     person.linkedin &&
-    !/^https:\/\/(?:[a-z]{2,3}\.)?linkedin\.com\/in\/[^/?#\s]+\/?(?:\?[^#\s]*)?$/.test(
+    !/^https:\/\/(?:[a-z]{2,3}\.)?linkedin\.com\/in\/[a-zA-Z0-9_-]{1,150}\/?(?:\?[^#\s]*)?$/.test(
       person.linkedin,
     )
   )

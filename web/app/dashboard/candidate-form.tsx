@@ -111,6 +111,7 @@ export function CandidateForm({
       return;
     }
     onChange(next.length ? next : [blankPerson()]);
+    if (authorized) onAuthorize(false);
     select(position);
     setError("");
   }
@@ -383,8 +384,9 @@ export function CandidateForm({
             </label>
           </div>
           <p className="text-xs text-muted-foreground">
-            Chakra uses résumé text, public GitHub projects and the optional
-            profile PDF. The LinkedIn URL is for your reference.
+            Chakra reads public projects and commits through GitHub’s API.
+            Upload a LinkedIn PDF to include work history. The LinkedIn URL
+            stays available as a reference.
           </p>
         </div>
       </div>
@@ -395,7 +397,8 @@ export function CandidateForm({
           checked={authorized}
           onChange={(e) => onAuthorize(e.target.checked)}
         />
-        I have permission to process these materials and send relevant text to
+        I have permission from each candidate to process their documents and
+        public GitHub work, including code excerpts, and send relevant text to
         OpenAI for interview personalization.
       </label>
     </section>

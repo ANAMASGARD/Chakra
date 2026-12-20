@@ -45,3 +45,16 @@ test("unknown file hosts and malformed columns need correction", () => {
   assert.match(problem(p, [p]), /Attach/);
   assert.throws(() => parseSheet("Name,Email\nOne,one@example.org,Second"));
 });
+
+test("LinkedIn imports accept profile slugs and reject unsafe path segments", () => {
+  const [person] = peopleFrom(
+    parseSheet(
+      "Name,Email,Resume,LinkedIn\nOne,one@example.org,https://drive.google.com/open?id=abc,https://in.linkedin.com/in/one-123/?trk=x",
+    ),
+  );
+  assert.equal(problem(person, [person]), "");
+  for (const slug of ["..", "%2e%2e", "one%2fother", "one/posts"]) {
+    const invalid = { ...person, linkedin: `https://linkedin.com/in/${slug}` };
+    assert.match(problem(invalid, [invalid]), /LinkedIn/);
+  }
+});

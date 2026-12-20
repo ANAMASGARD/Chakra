@@ -6,7 +6,7 @@ Memory for humans and coding agents: what exists today, why we chose it, and wha
 
 Chakra is an **AI voice interviewer** for structured first-round technical screens. Recruiters define a role, duration and rubric. Candidates register through an invitation link. The goal is to support every evaluation with timestamped evidence and leave the hiring decision to a recruiter.
 
-**Current scope, 2026-12-20.** [Chakra](https://chakra.superacharya.com) runs on Vercel. Next.js and FastAPI support interview setup, candidate imports, personalization, invitations and email verification. Registration is the end of the current candidate flow. Voice, recording and evidence-backed reports remain ahead.
+**Current scope, 2026-12-20.** [Chakra](https://chakra.superacharya.com) runs on Vercel. Next.js and FastAPI support interview setup, candidate imports, invitations and email verification. The API can retrieve relevant résumé, LinkedIn PDF and public GitHub passages for a verified candidate. The candidate experience ends at registration. Voice, recording and evidence-backed reports remain ahead.
 
 ---
 
@@ -176,6 +176,20 @@ Resend verified `chakra.superacharya.com` for sending. The API uses a domain-res
 
 **Email checks.** The local FastAPI flow sent both templates to Resend's delivery simulator. Both were delivered with the expected HTML and plain text. Repeating an invitation returned the same email ID. The delivered code established a registration session and a second use was rejected. No real candidate was emailed.
 
+### 10. Candidate memory and GitHub enrichment (2026-12-20)
+
+Recruiters can include a LinkedIn profile PDF at creation or add it later in **Invite candidates** without replacing the invitation. A LinkedIn URL remains a reference. Chakra uses no paid proxy or automated LinkedIn scraping. The individual and CSV forms share the same permission check. Editing the materials clears that confirmation.
+
+The processor prioritizes résumés, then LinkedIn PDFs. Once a résumé is ready, sharing works even if an optional source is unavailable. GitHub imports use the public REST API directly. New submissions can include project summaries, languages, README excerpts, author-matched commits and selected code additions. Excerpts require a recognized permissive license. Merge diffs are excluded. Earlier submissions retain their original metadata-only authorization.
+
+The API and worker share a GitHub cooldown in Postgres. They serialize GitHub jobs, reserve the last ten reported requests for summaries and respect reset times. Without a token, the reader looks deeper into one project per profile. With a dedicated read-only token, it can inspect three. The dashboard distinguishes partial imports and quota delays. See the [worker setup](api/README.md#candidate-memory) and [source research](docs/research/candidate-enrichment.md).
+
+The private `session_context` lookup checks registration and interview access again after embedding a query. It returns up to five distinct candidate passages with provenance and similarity. A temporary embedding outage preserves access to the rubric with empty background. Pausing or archiving invalidates processing leases. Workers check those leases between batches. Profile material can inform future questions. Scores still require timestamped interview evidence.
+
+**Neon migration.** Rehearsed the repeatable schema upgrade twice on a temporary schema-only branch, then applied it to the linked production database over a direct connection. A fresh connection verified `sources.authorization_version`, the shared `github_quota` row, the `active_github_jobs` index and pgvector. Existing jobs default to authorization version 1.
+
+**Checks.** The full suite passed 30 API tests including the opt-in OpenAI test. The clean release run passed 29 API tests with the paid check skipped, four frontend tests, Ruff, Biome and the Next.js production build. A synthetic two-candidate run with real OpenAI embeddings, simulated GitHub responses and local pgvector took 3.00 seconds for ingestion and 0.53 seconds for one query. A separate temporary-table check on Neon excluded the other candidate’s more similar passage. With GitHub paused, a local batch using simulated storage and embeddings processed 200 PDFs and unlocked 100 invitations. Twelve concurrent claims acquired one GitHub lease after the cooldown. Production throughput remains unmeasured.
+
 ---
 
 ## Repository map (agent quick reference)
@@ -194,7 +208,8 @@ Resend verified `chakra.superacharya.com` for sending. The API uses a domain-res
 | `web/public/dashboard/` | Sample candidate portraits |
 | `api/main.py`, `security.py`, `interviews.py`, `invitations.py` | FastAPI routes, Clerk verification, recruiter operations and candidate access |
 | `api/database.py`, `schema.sql`, `materials.py`, `processing.py` | Neon schema, private storage, source processing, retrieval and cleanup |
-| `api/test_interviews.py`, `web/tests/candidate-import.test.ts` | API integration tests and CSV import tests |
+| `api/github_projects.py`, `api/source_text.py` | GitHub request limits, source attribution and text cleanup |
+| `api/test_interviews.py`, `api/test_sources.py`, `web/tests/candidate-import.test.ts` | API integration, retrieval, source and CSV import tests |
 | `agent/` | LiveKit agent (Python) — voice pipeline |
 | `neon.ts` | Neon IaC (buckets, branch policy); `neon deploy` at repo root |
 | `.neon` | Local link to the Neon project and branch |
@@ -223,7 +238,8 @@ Resend verified `chakra.superacharya.com` for sending. The API uses a domain-res
 | `7c651a2` | Responsive homepage, Clerk account actions, and interactive sample scorecard |
 | `0c03b29` | Recruiter navigation, interviews, candidate pipeline, reviews, analytics and settings |
 | `a05ee8d` | Three-step interview setup, rubric editor, candidate preview and draft activation |
-| `feat: personalize interviews and verify candidate invitations` | Recruiter persistence, candidate imports, pgvector retrieval, Resend registration and Vercel deployment |
+| `61298ab` | Recruiter persistence, candidate imports, pgvector retrieval, Resend registration and Vercel deployment |
+| `feat: enrich candidate memory and guard interview retrieval` | GitHub enrichment, LinkedIn PDF fallback, shared quota handling and verified retrieval |
 
 Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
@@ -233,6 +249,7 @@ Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
 - The deployed app uses Clerk development credentials. A full signed-in production run with a real inbox is still pending.
 - The hosted API and daily maintenance job are deployed. A continuously running hosted processing worker and delivery-event tracking remain open.
+- GitHub runs anonymously until a dedicated public-read token is configured. Monitor quota delays and processing latency before increasing import volume.
 - Recording consent, room tokens, LiveKit voice, reconnect recovery, transcript evidence, scoring and persisted recruiter decisions remain open. The homepage scorecard is illustrative.
 - Plan versioned migrations for the FastAPI schema and the separate Drizzle schema before evolving production data.
 

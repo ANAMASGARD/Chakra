@@ -37,6 +37,16 @@ CREATE TABLE IF NOT EXISTS sources (
   attempts int NOT NULL DEFAULT 0, available_at timestamptz NOT NULL DEFAULT now(),
   lease uuid, error text, UNIQUE(candidate_id,kind)
 );
+-- Upgrade existing jobs in place. Never expand access under the old disclosure.
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS authorization_version smallint NOT NULL DEFAULT 1;
+-- One queue gate shared by the API and standalone workers. No candidate data.
+CREATE TABLE IF NOT EXISTS github_quota (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+  retry_at timestamptz NOT NULL DEFAULT '-infinity'
+);
+INSERT INTO github_quota DEFAULT VALUES ON CONFLICT DO NOTHING;
+CREATE INDEX IF NOT EXISTS active_github_jobs ON sources(available_at)
+  WHERE kind='github' AND state='running';
 CREATE INDEX IF NOT EXISTS due_sources ON sources(available_at) WHERE state IN ('pending','running');
 CREATE TABLE IF NOT EXISTS passages (
   source_id uuid NOT NULL REFERENCES sources ON DELETE CASCADE,

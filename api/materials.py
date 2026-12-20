@@ -13,16 +13,14 @@ from botocore.config import Config
 from fastapi import APIRouter, HTTPException, UploadFile
 from pypdf import PdfReader
 
+import github_projects
 from database import transaction
 from security import Owner
+from source_text import MaterialError, clean_text
 
 router = APIRouter()
 LIMIT = 4 * 1024 * 1024
 BUCKET = "uploads"
-
-
-class MaterialError(Exception):
-    """A safe, actionable message for the recruiter."""
 
 
 @lru_cache
@@ -167,39 +165,21 @@ def pdf_text(source):
     return pages
 
 
-def github_text(url):
-    user = urlsplit(url).path.strip("/")
-    response = httpx.get(
-        f"https://api.github.com/users/{user}/repos",
-        params={"type": "owner", "sort": "updated", "per_page": 30},
-        timeout=12,
-    )
-    if response.status_code == 404:
-        raise MaterialError("GitHub account unavailable.")
-    response.raise_for_status()
-    repos = [
-        (
-            repo["full_name"],
-            " ".join(
-                filter(None, [repo["name"], repo["language"], repo["description"]])
-            ),
+def extract(source, *, on_github_limit=None):
+    """Return text and any safe warning, without extending legacy consent."""
+    if source["kind"] == "github":
+        return github_projects.project_text(
+            source["url"],
+            detailed=source["authorization_version"] == 2,
+            on_limit=on_github_limit,
         )
-        for repo in response.json()
-        if not repo["fork"]
-    ]
-    if not repos:
-        raise MaterialError("No public GitHub projects found.")
-    return repos
+    return pdf_text(source), None
 
 
-def chunks(source):
-    parts = (
-        github_text(source["url"]) if source["kind"] == "github" else pdf_text(source)
-    )
+def chunks(parts):
     seen = set()
     for location, text in parts:
-        text = re.sub(r"\S+@\S+|\+?\d[\d ().-]{8,}\d", " ", text.replace("\x00", ""))
-        clean = " ".join(text.split())
+        clean = clean_text(text)
         for start in range(0, len(clean), 1450):
             segment = clean[start : start + 1600].strip()
             if segment and segment not in seen:

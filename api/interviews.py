@@ -4,7 +4,13 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+)
 
 from database import transaction
 from materials import allowed_document
@@ -35,6 +41,8 @@ class Person(Model):
     resume: Document
     profile: Document | None = None
     github: str = Field(default="", max_length=100)
+    # V1 requests must retain their original serialized fingerprint on retry.
+    authorizationVersion: Literal[1, 2] = Field(default=1, exclude_if=lambda v: v == 1)
     linkedin: str = Field(default="", max_length=500)
     authorized: Literal[True]
 
@@ -49,7 +57,8 @@ class Person(Model):
     @classmethod
     def linkedin_valid(cls, url):
         if url and not re.fullmatch(
-            r"https://(?:[a-z]{2,3}\.)?linkedin\.com/in/[^/?#\s]+/?(?:\?[^#\s]*)?", url
+            r"https://(?:[a-z]{2,3}\.)?linkedin\.com/in/[a-zA-Z0-9_-]{1,150}/?(?:\?[^#\s]*)?",
+            url,
         ):
             raise ValueError("Invalid LinkedIn profile.")
         return url.split("?")[0]
@@ -77,7 +86,7 @@ class Save(Model):
     interview: Setup
 
 
-def attach(db, owner, candidate, kind, doc):
+def attach(db, owner, candidate, kind, doc, version):
     if doc.upload:
         taken = db.execute(
             """UPDATE uploads SET claimed=true WHERE id=%s AND owner_id=%s
@@ -87,8 +96,9 @@ def attach(db, owner, candidate, kind, doc):
         if not taken.rowcount:
             raise HTTPException(422, "Select the file again.")
     db.execute(
-        "INSERT INTO sources(candidate_id,kind,upload_id,url) VALUES (%s,%s,%s,%s)",
-        (candidate, kind, doc.upload, doc.url or None),
+        """INSERT INTO sources(candidate_id,kind,upload_id,url,authorization_version)
+        VALUES (%s,%s,%s,%s,%s)""",
+        (candidate, kind, doc.upload, doc.url or None, version),
     )
 
 
@@ -112,13 +122,23 @@ def add_people(db, owner, i):
             raise HTTPException(
                 409, f"Candidate {index} already exists for this interview."
             )
-        attach(db, owner, row["id"], "resume", person.resume)
+        attach(
+            db, owner, row["id"], "resume", person.resume, person.authorizationVersion
+        )
         if person.profile:
-            attach(db, owner, row["id"], "profile", person.profile)
+            attach(
+                db,
+                owner,
+                row["id"],
+                "profile",
+                person.profile,
+                person.authorizationVersion,
+            )
         if person.github:
             db.execute(
-                "INSERT INTO sources(candidate_id,kind,url) VALUES (%s,'github',%s)",
-                (row["id"], person.github),
+                """INSERT INTO sources(candidate_id,kind,url,authorization_version)
+                VALUES (%s,'github',%s,%s)""",
+                (row["id"], person.github, person.authorizationVersion),
             )
 
 
@@ -200,6 +220,13 @@ def save(owner: Owner, payload: Save, tasks: BackgroundTasks):
                 i.status,
             ),
         )
+        if i.status != "Active":
+            db.execute(
+                """UPDATE sources s SET state='pending',lease=NULL,available_at=now(),
+                attempts=greatest(0,attempts-1) FROM candidates c
+                WHERE s.candidate_id=c.id AND c.interview_id=%s AND s.state='running'""",
+                (i.id,),
+            )
         if i.status == "Archived":
             db.execute(
                 "UPDATE candidates SET token=gen_random_uuid() WHERE interview_id=%s",
@@ -233,7 +260,10 @@ def workspace(owner: Owner):
             WHEN r.state='failed' THEN 'Needs attention'
             WHEN r.state IN ('pending','running') THEN 'Processing'
             WHEN c.verified_at IS NOT NULL THEN 'Registered' ELSE 'Ready' END AS status,
-            (SELECT jsonb_agg(jsonb_build_object('kind',s.kind,'state',s.state,'error',s.error))
+            (SELECT jsonb_agg(jsonb_build_object('kind',s.kind,'state',
+                CASE WHEN s.kind='github' AND s.state='pending' AND
+                  (SELECT retry_at>now() FROM github_quota) THEN 'waiting'
+                ELSE s.state END,'error',s.error) ORDER BY s.kind)
             FROM sources s WHERE s.candidate_id=c.id) AS materials
             FROM candidates c JOIN interviews i ON c.interview_id=i.id
             LEFT JOIN sources r ON r.candidate_id=c.id AND r.kind='resume'
@@ -252,20 +282,37 @@ class Repair(Model):
 @router.post("/candidates/{candidate}/retry")
 def retry(candidate: UUID, body: Repair, owner: Owner, tasks: BackgroundTasks):
     with transaction() as db:
-        row = db.execute(
-            """SELECT s.id FROM sources s JOIN candidates c ON s.candidate_id=c.id
+        person = db.execute(
+            """SELECT c.linkedin, r.authorization_version FROM candidates c
             JOIN interviews i ON i.id=c.interview_id
-            WHERE c.id=%s AND i.owner_id=%s AND i.status='Active' AND s.kind=%s AND s.state='failed'
-            FOR UPDATE OF i,s""",
-            (candidate, owner, body.kind),
+            JOIN sources r ON r.candidate_id=c.id AND r.kind='resume'
+            WHERE c.id=%s AND i.owner_id=%s AND i.status='Active'
+              AND c.authorized_at IS NOT NULL FOR UPDATE OF i,c""",
+            (candidate, owner),
         ).fetchone()
-        if not row:
-            raise HTTPException(409, "Source unavailable or already processing.")
+        if not person:
+            raise HTTPException(409, "Source unavailable.")
+        row = db.execute(
+            """SELECT id, state='failed' AND available_at<=now() AS retryable
+            FROM sources WHERE candidate_id=%s AND kind=%s FOR UPDATE""",
+            (candidate, body.kind),
+        ).fetchone()
+        add_pdf = body.kind == "profile" and person["linkedin"] and body.replacement
+        if (row and not row["retryable"]) or (not row and not add_pdf):
+            raise HTTPException(409, "Source unavailable or still waiting to retry.")
         if body.replacement:
-            if not body.authorized or body.kind == "github":
+            if not body.authorized or body.kind not in ("resume", "profile"):
                 raise HTTPException(422, "Confirm your authorization.")
-            db.execute("DELETE FROM sources WHERE id=%s", (row["id"],))
-            attach(db, owner, candidate, body.kind, body.replacement)
+            if row:
+                db.execute("DELETE FROM sources WHERE id=%s", (row["id"],))
+            attach(
+                db,
+                owner,
+                candidate,
+                body.kind,
+                body.replacement,
+                person["authorization_version"],
+            )
             db.execute(
                 "UPDATE candidates SET authorized_at=now() WHERE id=%s", (candidate,)
             )

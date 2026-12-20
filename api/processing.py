@@ -3,50 +3,94 @@
 import logging
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from threading import Event
 
 import httpx
 import psycopg
 from botocore.exceptions import BotoCoreError, ClientError
+from opentelemetry import metrics
 from psycopg_pool import PoolTimeout
 
 from database import transaction
-from materials import BUCKET, MaterialError, chunks, file_key, storage
+from materials import BUCKET, chunks, extract, file_key, storage
+from source_text import MaterialError, RateLimited, clean_text
 
 MODEL = "text-embedding-3-small"
 logger = logging.getLogger(__name__)
+meter = metrics.get_meter("chakra.memory")
+source_time = meter.create_histogram("chakra.memory.source.duration", unit="s")
+query_time = meter.create_histogram("chakra.memory.retrieval.duration", unit="s")
+embedding_time = meter.create_histogram("chakra.memory.embedding.duration", unit="s")
+
+
+@lru_cache
+def embedding_client() -> httpx.Client:
+    # HTTPX clients pool connections and can be shared across worker threads.
+    return httpx.Client(timeout=30, limits=httpx.Limits(keepalive_expiry=30))
 
 
 def embed(texts):
-    result = []
-    for start in range(0, len(texts), 16):
-        batch = texts[start : start + 16]
-        response = httpx.post(
-            "https://api.openai.com/v1/embeddings",
-            headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
-            json={"model": MODEL, "input": batch},
-            timeout=30,
+    """Embed one batch. The worker validates the lease between batches."""
+    start_time = time.monotonic()
+    response = embedding_client().post(
+        "https://api.openai.com/v1/embeddings",
+        headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
+        json={"model": MODEL, "input": texts},
+    )
+    embedding_time.record(time.monotonic() - start_time)
+    if response.status_code == 429:
+        delay = response.headers.get("retry-after", "")
+        raise RateLimited(int(delay) if delay.isdecimal() else 60)
+    response.raise_for_status()
+    data = sorted(response.json()["data"], key=lambda item: item["index"])
+    if len(data) != len(texts) or any(
+        i != item["index"] or len(item["embedding"]) != 1536
+        for i, item in enumerate(data)
+    ):
+        raise ValueError("Incomplete embeddings")
+    return [str(item["embedding"]) for item in data]
+
+
+def pause_github(seconds: int):
+    with transaction() as db:
+        db.execute(
+            """UPDATE github_quota
+                SET retry_at=greatest(retry_at, now()+%s * interval '1 second')""",
+            (seconds,),
         )
-        response.raise_for_status()
-        data = sorted(response.json()["data"], key=lambda item: item["index"])
-        if len(data) != len(batch) or any(
-            i != item["index"] or len(item["embedding"]) != 1536
-            for i, item in enumerate(data)
-        ):
-            raise ValueError("Incomplete embeddings")
-        result.extend(str(item["embedding"]) for item in data)
-    return result
 
 
 def claim():
     with transaction() as db:
-        return db.execute("""
+        # Serialize GitHub claims across API instances and workers. This lock is
+        # released at commit, before fetching anything. PDFs always remain eligible.
+        gate = db.execute(
+            "SELECT 1 FROM github_quota WHERE retry_at<=now() FOR UPDATE SKIP LOCKED"
+        ).fetchone()
+        return db.execute(
+            """
         UPDATE sources SET state='running', attempts=attempts+1, lease=gen_random_uuid(),
               available_at=now()+interval '5 minutes'
         WHERE id=(SELECT s.id FROM sources s JOIN candidates c ON c.id=s.candidate_id
           JOIN interviews i ON i.id=c.interview_id WHERE i.status='Active' AND c.authorized_at IS NOT NULL
+          AND (s.kind <> 'github' OR (%s AND NOT EXISTS (
+            SELECT 1 FROM sources busy WHERE busy.kind='github'
+            AND busy.state='running' AND busy.available_at>now())))
           AND s.state IN ('pending','running') AND s.available_at<=now()
-          ORDER BY (s.kind='resume') DESC,s.available_at LIMIT 1 FOR UPDATE OF s SKIP LOCKED)
-        RETURNING *""").fetchone()
+          ORDER BY (s.kind='resume') DESC, (s.kind='profile') DESC, s.available_at
+          LIMIT 1 FOR UPDATE OF i,s SKIP LOCKED)
+        RETURNING *""",
+            (bool(gate),),
+        ).fetchone()
+
+
+ACTIVE_LEASE = """
+    s.id=%s AND s.lease=%s AND s.state='running' AND s.available_at>now()
+    AND EXISTS (SELECT 1 FROM candidates c JOIN interviews i ON i.id=c.interview_id
+        WHERE c.id=s.candidate_id AND c.authorized_at IS NOT NULL AND i.status='Active')
+"""
 
 
 def process_one():
@@ -54,16 +98,26 @@ def process_one():
     if not job:
         return False
     identity = (job["id"], job["lease"])
+    start = time.monotonic()
+    outcome = "superseded"
     try:
-        parts = list(chunks(job))
+        raw, warning = extract(job, on_github_limit=pause_github)
+        parts = list(chunks(raw))
         if not parts:
             raise MaterialError("No usable content. Replace the document.")
-        vectors = embed([text for _, text in parts])
+        vectors = []
+        for offset in range(0, len(parts), 16):
+            with transaction() as db:
+                if not db.execute(
+                    "SELECT 1 FROM sources s WHERE " + ACTIVE_LEASE, identity
+                ).fetchone():
+                    return True
+            vectors.extend(embed([text for _, text in parts[offset : offset + 16]]))
         with transaction() as db:
             saved = db.execute(
-                """UPDATE sources SET state='ready',error=NULL,lease=NULL
-                WHERE id=%s AND lease=%s AND state='running'""",
-                identity,
+                "UPDATE sources s SET state='ready',error=%s,lease=NULL WHERE "
+                + ACTIVE_LEASE,
+                (warning, *identity),
             )
             if saved.rowcount:
                 with db.cursor() as cur:
@@ -75,19 +129,28 @@ def process_one():
                             for idx, (loc, text) in enumerate(parts)
                         ],
                     )
+                outcome = "partial" if warning else "ready"
     except Exception as exc:  # noqa: BLE001 - isolate each job and keep provider bodies private
         logger.warning("Source job failed (%s)", type(exc).__name__)
         permanent = isinstance(exc, MaterialError)
         error = (
             str(exc) if permanent else "Processing failed. Check the source and retry."
         )
-        status = "failed" if permanent or job["attempts"] >= 3 else "pending"
+        outcome = "failed" if permanent or job["attempts"] >= 3 else "pending"
+        delay = 5 * job["attempts"] if outcome == "pending" else 0
+        if isinstance(exc, RateLimited):
+            delay = exc.seconds
+            error = "Provider request limit reached. Please retry later."
         with transaction() as db:
             db.execute(
                 """UPDATE sources SET state=%s,error=%s,lease=NULL,
               available_at=now()+%s * interval '1 second' WHERE id=%s AND lease=%s""",
-                (status, error, 5 * job["attempts"], *identity),
+                (outcome, error, delay, *identity),
             )
+    finally:
+        source_time.record(
+            time.monotonic() - start, {"source": job["kind"], "outcome": outcome}
+        )
     return True
 
 
@@ -120,21 +183,47 @@ def session_context(session: str, question: str):
         return None
     if setup["mode"] == "general":
         return {**setup, "background": []}
-    vector = embed([question[:1600]])[0]
+
+    query = clean_text(question[:1600]) or setup["role"]
+    start = time.monotonic()
+    try:
+        vector = embed([query])[0]
+    except (
+        httpx.HTTPError,
+        TimeoutError,
+        RateLimited,
+        ValueError,
+        KeyError,
+        IndexError,
+    ):
+        # The caller can continue with the rubric when the provider is down.
+        vector = None
+
+    # Revalidate the session in the same snapshot as the search. A valid session
+    # with no passages is distinct from one revoked during the provider call.
     with transaction() as db:
-        # Recheck the session after the embedding call, including any intervening revocation.
-        passages = db.execute(
+        current = db.execute(
             """WITH participant AS ("""
             + lookup
             + """)
-          SELECT s.kind,p.content,p.provenance FROM participant
-          JOIN sources s ON s.candidate_id=participant.candidate_id
-          JOIN passages p ON p.source_id=s.id
-          WHERE s.state='ready' AND p.model=%s
-          ORDER BY p.embedding <=> %s::vector LIMIT 5""",
-            (key, MODEL, vector),
-        ).fetchall()
-    return {**setup, "background": passages} if passages else None
+            SELECT participant.*, COALESCE((
+              SELECT jsonb_agg(ranked ORDER BY similarity DESC, kind, provenance)
+              FROM (SELECT * FROM (
+                SELECT DISTINCT ON (p.content) s.kind, p.content, p.provenance,
+                       1 - (p.embedding <=> %s::vector) AS similarity
+                FROM sources s JOIN passages p ON p.source_id=s.id
+                WHERE s.candidate_id=participant.candidate_id AND s.state='ready'
+                  AND p.model=%s AND %s
+                ORDER BY p.content, s.kind, p.position
+              ) unique_text ORDER BY similarity DESC, kind, provenance LIMIT 5) ranked
+            ),'[]') AS background FROM participant""",
+            (key, vector, MODEL, vector is not None),
+        ).fetchone()
+    query_time.record(time.monotonic() - start)
+    if not current:
+        return None
+    current["retrieval"] = "ready" if vector else "unavailable"
+    return current
 
 
 def cleanup():
@@ -168,15 +257,33 @@ def cleanup():
             db.execute("DELETE FROM uploads WHERE id=%s", (file["id"],))
 
 
-if __name__ == "__main__":
-    last = 0
-    while True:
+def worker(stop: Event):
+    while not stop.is_set():
         try:
-            if time.monotonic() - last > 300 or not last:
-                cleanup()
-                last = time.monotonic()
             if not process_one():
-                time.sleep(5)
+                stop.wait(1)
         except (OSError, psycopg.Error, PoolTimeout):
             logger.warning("Database unavailable. Retrying in 15 seconds.")
-            time.sleep(15)
+            stop.wait(15)
+
+
+def run_worker():
+    stop = Event()
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        tasks = [executor.submit(worker, stop) for _ in range(3)]
+        try:
+            while True:
+                for task in tasks:
+                    if task.done():
+                        task.result()
+                try:
+                    cleanup()
+                except (OSError, psycopg.Error, PoolTimeout):
+                    logger.warning("Cleanup unavailable. Retrying on the next sweep.")
+                stop.wait(300)
+        finally:
+            stop.set()
+
+
+if __name__ == "__main__":
+    run_worker()
