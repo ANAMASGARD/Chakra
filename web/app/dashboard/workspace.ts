@@ -4,6 +4,10 @@ export type Interview = {
   id: string;
   role: string;
   context?: string;
+  mode?: "general" | "personalized";
+  template?: string;
+  revision?: number;
+  token?: string;
   duration: number;
   rubric: string;
   status: InterviewStatus;
@@ -12,7 +16,7 @@ export type Interview = {
 
 export type InterviewInput = Pick<
   Interview,
-  "role" | "context" | "duration" | "rubric" | "status"
+  "role" | "context" | "mode" | "template" | "duration" | "rubric" | "status"
 >;
 
 export type Evaluation = {
@@ -28,9 +32,28 @@ export type Candidate = {
   id: string;
   name: string;
   avatar?: string;
+  email?: string;
+  github?: string;
+  linkedin?: string;
+  token?: string;
+  materials?: {
+    kind: "resume" | "github" | "profile";
+    state: string;
+    error?: string;
+  }[];
   interviewId: string;
   source: (typeof sources)[number];
-  status: "Invited" | "In progress" | "Review needed" | "Reviewed" | "Advanced";
+  status:
+    | "Ready"
+    | "Processing"
+    | "Needs attention"
+    | "Registered"
+    | "Expired"
+    | "Invited"
+    | "In progress"
+    | "Review needed"
+    | "Reviewed"
+    | "Advanced";
   invitedAt: string;
   scheduledAt?: string;
   completedAt?: string;
@@ -83,7 +106,7 @@ export function getPipeline(candidates: Candidate[]) {
     completed + candidates.filter((c) => c.status === "In progress").length;
   const invited = candidates.length;
   const stages = [
-    { name: "Invited", value: invited },
+    { name: "Candidates", value: invited },
     { name: "Started", value: started },
     { name: "Completed", value: completed },
     { name: "Reviewed", value: reviewed },
@@ -91,7 +114,7 @@ export function getPipeline(candidates: Candidate[]) {
   ];
   const segments = [
     { name: "Reviewed", value: reviewed, color: "var(--chart-1)" },
-    { name: "Invited", value: invited - started, color: "var(--chart-2)" },
+    { name: "Candidates", value: invited - started, color: "var(--chart-2)" },
     {
       name: "In progress",
       value: started - completed,

@@ -3,8 +3,22 @@ name = "api"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "boto3>=1.45.5",
+    "email-validator>=2.4.0",
     "fastapi[standard]>=0.168.3",
+    "httpx>=0.29.0",
     "livekit-api>=2.0.1",
     "opentelemetry-instrumentation-fastapi>=0.67b2",
     "opentelemetry-sdk>=1.46.2",
+    "psycopg[binary,pool]>=3.3.10",
+    "pyjwt[crypto]>=2.15.1",
+    "pypdf>=7.4.2",
+    "python-dotenv>=1.2.4",
+    "resend>=2.60.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
 ]

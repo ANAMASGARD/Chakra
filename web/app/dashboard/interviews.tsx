@@ -15,6 +15,7 @@ import {
   Pin,
   PinOff,
   Play,
+  Send,
   Smartphone,
   Users,
 } from "lucide-react";
@@ -74,6 +75,7 @@ function RoleIcon({ id }: { id: string }) {
 }
 
 export type InterviewAction =
+  | "share"
   | "edit"
   | "duplicate"
   | "toggle"
@@ -100,6 +102,12 @@ function InterviewMenu({ item, manage }: { item: Interview; manage: Manage }) {
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-48">
         <DropdownMenuGroup>
+          {active && (
+            <DropdownMenuItem onClick={() => manage("share", item)}>
+              <Send />
+              Invite candidates
+            </DropdownMenuItem>
+          )}
           {!archived && (
             <DropdownMenuItem onClick={() => manage("edit", item)}>
               <Pencil />
@@ -241,8 +249,14 @@ export function InterviewList({
                               {item.role}
                             </Button>
                           </div>
-                          <p className="text-xs text-muted-foreground sm:hidden">
-                            {item.duration} min · {count} candidates
+                          <p className="text-xs text-muted-foreground">
+                            {item.mode === "personalized"
+                              ? "Personalized"
+                              : "General"}
+                            <span className="sm:hidden">
+                              {" "}
+                              · {item.duration} min · {count} candidates
+                            </span>
                           </p>
                         </div>
                       </div>
@@ -269,7 +283,21 @@ export function InterviewList({
                       </Badge>
                     </TableCell>
                     <TableCell>
-                      <InterviewMenu item={item} manage={manage} />
+                      <div className="flex items-center justify-end gap-1">
+                        {item.status === "Active" && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="rounded-full"
+                            aria-label={`Invite candidates to ${item.role}`}
+                            onClick={() => manage("share", item)}
+                          >
+                            <Send />
+                            <span className="hidden md:inline">Invite</span>
+                          </Button>
+                        )}
+                        <InterviewMenu item={item} manage={manage} />
+                      </div>
                     </TableCell>
                   </TableRow>
                 );

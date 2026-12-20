@@ -32,7 +32,7 @@ import { useWorkspace } from "../workspace-context";
 import s from "./analytics.module.css";
 
 const series = {
-  invited: { label: "Invitations", color: "var(--chart-1)" },
+  invited: { label: "Candidates added", color: "var(--chart-1)" },
   completed: { label: "Completed", color: "var(--chart-1)" },
   average: { label: "Average minutes", color: "var(--chart-1)" },
 };
@@ -74,7 +74,7 @@ function TrendCard({ duration = false }: { duration?: boolean }) {
       />
       <CardContent className={s.trend}>
         <div className={s.legend}>
-          <span>{duration ? "Completed" : "Invited"}</span>
+          <span>{duration ? "Completed" : "Added"}</span>
           <span>{duration ? "Avg. minutes" : "Completed"}</span>
           <span>Last {days} days</span>
         </div>
@@ -223,7 +223,7 @@ function TrendCard({ duration = false }: { duration?: boolean }) {
             ? completed
               ? `The busiest day was ${peak.label}, with ${peak.completed} completed interviews${peak.average ? ` averaging ${peak.average} minutes` : ""}.`
               : "No interviews were completed in this period."
-            : `${invited} invitations went out and ${completed} interviews were completed in the last ${days} days.`}
+            : `${invited} candidates were added and ${completed} interviews were completed in the last ${days} days.`}
         </Takeaway>
       </CardContent>
     </Card>
@@ -365,7 +365,7 @@ export default function Analytics() {
           label="Interviews completed"
           value={completed}
           chip={`${percent(completed, invited).toFixed(0)}%`}
-          detail="of invites"
+          detail="of candidates"
           onOpen={() => router.push("/dashboard/interviews")}
         />
         <Metric

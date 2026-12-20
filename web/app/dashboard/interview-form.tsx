@@ -1,4 +1,12 @@
-import { ArrowLeft, ArrowRight, Check, FilePenLine, Plus } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  FilePenLine,
+  Plus,
+  UserRound,
+  Users,
+} from "lucide-react";
 import { useRef, useState } from "react";
 import { ShineButton } from "@/components/shine";
 import { Button } from "@/components/ui/button";
@@ -19,22 +27,44 @@ import {
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { CandidateForm } from "./candidate-form";
+import { blankPerson, type Person, problem } from "./imports";
 import styles from "./interview-form.module.css";
 import { CandidatePreview, InterviewReview } from "./interview-preview";
 import { parseSkills, RubricEditor } from "./rubric-editor";
 import type { Interview, InterviewInput } from "./workspace";
 
-const steps = ["Details", "Rubric", "Review"] as const;
-type Step = (typeof steps)[number];
+type Step = "Details" | "Rubric" | "Candidates" | "Review";
 
 export function InterviewForm({
   interview,
   onSave,
+  adding = false,
+  hasPeople = false,
+  busy,
 }: {
   interview?: Interview;
-  onSave: (input: InterviewInput) => void;
+  adding?: boolean;
+  hasPeople?: boolean;
+  busy: string;
+  onSave: (
+    input: InterviewInput,
+    people: Person[],
+    id: string,
+  ) => Promise<void>;
 }) {
-  const [step, setStep] = useState<Step>("Details");
+  const [draftId] = useState(() => interview?.id ?? crypto.randomUUID());
+  const [step, setStep] = useState<Step>(adding ? "Candidates" : "Details");
+  const [mode, setMode] = useState(interview?.mode ?? "general");
+  const [template, setTemplate] = useState(interview?.template ?? "");
+  const [people, setPeople] = useState<Person[]>(() => [blankPerson()]);
+  const [authorized, setAuthorized] = useState(false);
+  const personalize = mode === "personalized" && (!hasPeople || adding);
+  const steps: Step[] = adding
+    ? ["Candidates", "Review"]
+    : personalize
+      ? ["Details", "Rubric", "Candidates", "Review"]
+      : ["Details", "Rubric", "Review"];
   const [role, setRole] = useState(interview?.role ?? "");
   const [duration, setDuration] = useState(interview?.duration ?? 30);
   const [context, setContext] = useState(interview?.context ?? "");
@@ -53,7 +83,8 @@ export function InterviewForm({
     body.current?.scrollTo(0, 0);
   }
 
-  function advance(action: "next" | "draft") {
+  async function advance(action: "next" | "draft") {
+    if (busy) return;
     if (!role.trim()) {
       setError("Enter the role you’re hiring for.");
       body.current?.querySelector<HTMLInputElement>("#role")?.focus();
@@ -73,31 +104,60 @@ export function InterviewForm({
       if (step === "Rubric") {
         setSkills(criteria);
         setPendingSkill("");
+        return go(personalize ? "Candidates" : "Review");
+      }
+      if (step === "Candidates") {
+        for (const [i, p] of people.entries()) {
+          const issue = problem(p, people);
+          if (issue) {
+            setError(`Candidate ${i + 1} · ${issue}`);
+            return;
+          }
+        }
+        if (!authorized) {
+          setError("Confirm permission to process these materials.");
+          return;
+        }
         return go("Review");
       }
     }
-    onSave({
-      role: role.trim(),
-      duration,
-      context: context.trim(),
-      rubric: criteria.join("\n"),
-      status:
-        action === "draft"
-          ? "Draft"
-          : interview?.status === "Paused"
-            ? "Paused"
-            : "Active",
-    });
+    try {
+      setError("");
+      await onSave(
+        {
+          mode,
+          template,
+          role: role.trim(),
+          duration,
+          context: context.trim(),
+          rubric: criteria.join("\n"),
+          status:
+            action === "draft"
+              ? "Draft"
+              : interview?.status === "Paused"
+                ? "Paused"
+                : "Active",
+        },
+        personalize && action !== "draft" ? people : [],
+        draftId,
+      );
+    } catch (e) {
+      setError((e as Error).message);
+    }
   }
 
   return (
     <DialogContent className={styles.dialog}>
       <DialogHeader className={styles.header}>
         <DialogTitle className="text-2xl font-semibold tracking-tight">
-          {interview ? "Edit interview" : "Create interview"}
+          {adding
+            ? "Add candidates"
+            : interview
+              ? "Edit interview"
+              : "Create interview"}
         </DialogTitle>
         <DialogDescription>
-          AI voice interview · Changes reset on reload
+          {adding ? role : "Set up a first-round AI voice interview."}
         </DialogDescription>
         <ol className={styles.steps} aria-label="Interview setup">
           {steps.map((label, index) => {
@@ -134,12 +194,40 @@ export function InterviewForm({
         className={styles.form}
         onSubmit={(e) => {
           e.preventDefault();
-          advance("next");
+          void advance("next");
         }}
       >
         <div ref={body} tabIndex={-1} className={styles.body}>
           {step === "Details" && (
             <FieldGroup className="gap-4 sm:gap-6">
+              {!interview || (interview.status === "Draft" && !hasPeople) ? (
+                <div className="grid gap-2">
+                  <span className="text-sm font-medium">Interview type</span>
+                  <div className={styles.choices}>
+                    <button
+                      type="button"
+                      aria-pressed={mode === "general"}
+                      onClick={() => setMode("general")}
+                    >
+                      <Users />
+                      General
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={mode === "personalized"}
+                      onClick={() => setMode("personalized")}
+                    >
+                      <UserRound />
+                      Personalized
+                    </button>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {mode === "general"
+                      ? "One shared test and one public link for all candidates."
+                      : "Tailor questions to each résumé and share a private link."}
+                  </p>
+                </div>
+              ) : null}
               <Field data-invalid={!!error}>
                 <FieldLabel htmlFor="role">Role title</FieldLabel>
                 <Input
@@ -194,74 +282,148 @@ export function InterviewForm({
             </FieldGroup>
           )}
           {step === "Rubric" && (
-            <RubricEditor
-              role={role}
-              skills={skills}
-              value={pendingSkill}
-              onValueChange={setPendingSkill}
-              error={error}
+            <div className="grid gap-5 min-w-0 content-start">
+              <label htmlFor="test-template" className={styles.label}>
+                {mode === "general"
+                  ? "Shared test template"
+                  : "Core questions (optional)"}
+                <Textarea
+                  id="test-template"
+                  value={template}
+                  onChange={(e) => setTemplate(e.target.value)}
+                  placeholder="Paste your questions or test instructions here…"
+                  maxLength={30000}
+                  className="min-h-28 max-h-56 rounded-xl"
+                />
+              </label>
+              <RubricEditor
+                role={role}
+                skills={skills}
+                value={pendingSkill}
+                onValueChange={setPendingSkill}
+                error={error}
+                onChange={(next) => {
+                  setSkills(next);
+                  setError("");
+                }}
+              />
+            </div>
+          )}
+          {step === "Candidates" && (
+            <CandidateForm
+              people={people}
+              authorized={authorized}
+              onAuthorize={setAuthorized}
               onChange={(next) => {
-                setSkills(next);
+                setPeople(next);
+                setAuthorized(false);
                 setError("");
               }}
             />
           )}
           {step === "Review" && (
-            <InterviewReview
-              role={role.trim()}
-              duration={duration}
-              context={context.trim()}
-              skills={skills}
-              paused={interview?.status === "Paused"}
-              onEdit={go}
-            />
+            <div className="min-w-0 grid gap-3 content-start">
+              <div className="text-primary text-sm font-semibold">
+                {mode === "general"
+                  ? "General · Shared link"
+                  : "Personalized · Individual links"}
+              </div>
+              {personalize && (
+                <button
+                  className="text-left text-sm rounded-xl bg-muted p-3 cursor-pointer wrap-anywhere"
+                  type="button"
+                  onClick={() => go("Candidates")}
+                >
+                  {people.length === 1
+                    ? `${people[0].name} · ${people[0].email}`
+                    : `${people.length} candidates`}{" "}
+                  · Edit
+                </button>
+              )}
+              {template && (
+                <details className="text-sm whitespace-pre-wrap wrap-anywhere">
+                  <summary className="cursor-pointer font-medium">
+                    Test template
+                  </summary>
+                  {template}
+                </details>
+              )}
+              <InterviewReview
+                role={role.trim()}
+                duration={duration}
+                context={context.trim()}
+                skills={skills}
+                paused={interview?.status === "Paused"}
+                onEdit={adding ? undefined : go}
+              />
+            </div>
           )}
-          <CandidatePreview role={role.trim()} duration={duration} />
+          {step !== "Candidates" && (
+            <CandidatePreview role={role.trim()} duration={duration} />
+          )}
         </div>
-        <DialogFooter className={styles.footer}>
-          {step === "Details" ? (
-            <DialogClose render={<Button type="button" variant="ghost" />}>
-              Cancel
-            </DialogClose>
-          ) : (
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={() => go(step === "Review" ? "Rubric" : "Details")}
+        <div>
+          {error && step !== "Details" && step !== "Rubric" && (
+            <p
+              role="alert"
+              className="text-sm px-6 text-destructive pb-2 wrap-anywhere"
             >
-              <ArrowLeft />
-              Back
-            </Button>
+              {error}
+            </p>
           )}
-          {canDraft && (
-            <Button
-              type="button"
-              variant="outline"
-              className="h-11 rounded-full bg-card px-4"
-              onClick={() => advance("draft")}
-            >
-              <FilePenLine />
-              Save draft
-            </Button>
-          )}
-          <ShineButton type="submit">
-            {step !== "Review" ? (
-              <>
-                {step === "Details" ? "Continue" : "Review interview"}
-                <ArrowRight />
-              </>
-            ) : !interview ? (
-              <>
-                <Plus />
-                Create interview
-              </>
-            ) : canDraft ? (
-              "Activate interview"
+          <DialogFooter className={styles.footer}>
+            {step === steps[0] ? (
+              <DialogClose render={<Button type="button" variant="ghost" />}>
+                Cancel
+              </DialogClose>
             ) : (
-              "Save changes"
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => go(steps[steps.indexOf(step) - 1])}
+                disabled={!!busy}
+              >
+                <ArrowLeft />
+                Back
+              </Button>
             )}
-          </ShineButton>
-        </DialogFooter>
+            {canDraft &&
+              (!personalize || step === "Details" || step === "Rubric") && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="h-11 rounded-full bg-card px-4"
+                  disabled={!!busy}
+                  onClick={() => advance("draft")}
+                >
+                  <FilePenLine />
+                  Save draft
+                </Button>
+              )}
+            <ShineButton type="submit" disabled={!!busy}>
+              {busy ||
+                (step !== "Review" ? (
+                  <>
+                    {steps[steps.indexOf(step) + 1] === "Review"
+                      ? "Review interview"
+                      : "Continue"}
+                    <ArrowRight />
+                  </>
+                ) : adding ? (
+                  "Add candidates"
+                ) : !interview ? (
+                  <>
+                    <Plus />
+                    Create interview
+                  </>
+                ) : canDraft ? (
+                  "Activate interview"
+                ) : (
+                  "Save changes"
+                ))}
+            </ShineButton>
+          </DialogFooter>
+        </div>
       </form>
     </DialogContent>
   );

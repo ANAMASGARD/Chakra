@@ -79,22 +79,24 @@ export function InterviewReview({
   context: string;
   skills: string[];
   paused: boolean;
-  onEdit: (step: "Details" | "Rubric") => void;
+  onEdit?: (step: "Details" | "Rubric") => void;
 }) {
   return (
     <div className={styles.review}>
       <div className="flex items-center justify-between">
         <h3>Interview details</h3>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          aria-label="Edit details"
-          onClick={() => onEdit("Details")}
-        >
-          <Pencil />
-          Edit
-        </Button>
+        {onEdit && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="Edit details"
+            onClick={() => onEdit("Details")}
+          >
+            <Pencil />
+            Edit
+          </Button>
+        )}
       </div>
       <p className="text-lg font-semibold tracking-tight">{role}</p>
       <p className="flex items-center gap-1.5 text-muted-foreground">
@@ -104,16 +106,18 @@ export function InterviewReview({
       {context && <p className="mt-2 whitespace-pre-wrap">{context}</p>}
       <div className="mt-4 flex items-center justify-between border-t pt-4">
         <h3>Evaluation rubric</h3>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          aria-label="Edit rubric"
-          onClick={() => onEdit("Rubric")}
-        >
-          <Pencil />
-          Edit
-        </Button>
+        {onEdit && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="Edit rubric"
+            onClick={() => onEdit("Rubric")}
+          >
+            <Pencil />
+            Edit
+          </Button>
+        )}
       </div>
       <ul className="grid gap-2">
         {skills.map((skill) => (
@@ -126,7 +130,7 @@ export function InterviewReview({
       <p className="mt-3 text-sm text-muted-foreground">
         {paused
           ? "This interview will stay paused."
-          : "No invitations will be sent."}
+          : "You choose when to share the link."}
       </p>
     </div>
   );

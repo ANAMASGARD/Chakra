@@ -269,3 +269,109 @@
     padding-block: 0.5rem;
   }
 }
+
+.choices,
+.pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+.choices button,
+.roster button,
+.upload {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 0.85rem;
+  padding: 0.85rem 0.65rem;
+  font-size: 0.875rem;
+  cursor: pointer;
+  min-width: 0;
+  &:hover {
+    background: var(--muted);
+  }
+  &[aria-pressed="true"] {
+    background: var(--accent);
+    border-color: var(--primary);
+    color: var(--accent-foreground);
+  }
+  &:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  & svg {
+    width: 1.125rem;
+    height: 1.125rem;
+    flex-shrink: 0;
+  }
+}
+.label {
+  display: grid;
+  align-content: start;
+  font-size: 0.875rem;
+  gap: 0.4rem;
+  font-weight: 500;
+  min-width: 0;
+}
+.label input {
+  border-radius: 0.7rem;
+  height: 2.65rem;
+  padding-inline: 0.8rem;
+  font-weight: 400;
+}
+.upload {
+  border-style: dashed;
+  background: var(--plot-tint);
+  font-weight: 500;
+  min-height: 3.4rem;
+  &:focus-within {
+    outline: 2px solid var(--primary);
+  }
+}
+.peopleGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.3rem;
+}
+.roster {
+  display: grid;
+  gap: 0.35rem;
+  overflow-y: auto;
+  max-height: 10rem;
+}
+.roster button {
+  justify-content: space-between;
+  padding: 0.6rem 0.7rem;
+  text-align: left;
+}
+@media (min-width: 47rem) {
+  .peopleGrid:has(.roster) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2.35fr);
+  }
+  .roster {
+    max-height: 18rem;
+  }
+}
+@media (max-width: 38rem) {
+  .pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .steps li:not([aria-current="step"]) {
+    font-size: 0;
+    gap: 0;
+  }
+  .steps li:not([aria-current="step"]) button {
+    gap: 0;
+  }
+  .steps li:not([aria-current="step"]) button svg {
+    width: 14px;
+  }
+  .choices button,
+  .upload {
+    font-size: 0.8rem;
+    gap: 0.35rem;
+    padding-inline: 0.35rem;
+  }
+}

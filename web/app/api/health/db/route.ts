@@ -3,6 +3,8 @@ import { getDb } from "@/db";
 import { dbHealthChecks } from "@/db/schema";
 
 export async function GET() {
+  // These write probes are for local development. Production storage lives in FastAPI.
+  if (process.env.VERCEL) return new Response(null, { status: 404 });
   const db = getDb();
   const inserted = await db
     .insert(dbHealthChecks)

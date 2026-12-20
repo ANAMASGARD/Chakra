@@ -57,6 +57,15 @@ function Source({ source }: { source: Candidate["source"] }) {
 }
 
 function note(person: Candidate) {
+  if (person.status === "Registered")
+    return "Email verified. Registration is complete.";
+  if (person.status === "Ready")
+    return "Ready to share a private interview link.";
+  if (person.status === "Processing")
+    return "Preparing the interview from candidate materials.";
+  if (person.status === "Needs attention")
+    return "Open Invite candidates to retry or replace the résumé.";
+  if (person.status === "Expired") return "The retention period has ended.";
   if (person.evaluation) return person.evaluation.insight;
   if (person.status === "Invited")
     return person.scheduledAt
@@ -94,7 +103,7 @@ export function CandidateCard({
         <div className="flex items-center justify-between gap-1.5">
           <CardDescription className="truncate">{role}</CardDescription>
           <Badge variant="secondary">
-            {person.completedAt ? "Completed" : "Invited"}{" "}
+            {person.completedAt ? "Completed" : "Added"}{" "}
             {formatDay(date.slice(0, 10))}
           </Badge>
         </div>
@@ -148,12 +157,26 @@ export function CandidateDetails({
         <CandidateAvatar person={person} />
         <DialogTitle className="wrap-anywhere">{person.name}</DialogTitle>
         <DialogDescription className="wrap-anywhere">
-          {role && `${role.role} · ${role.duration} min`}
+          {person.email} {role && `${role.role} · ${role.duration} min`}
         </DialogDescription>
       </DialogHeader>
       <Badge variant="secondary" data-status={person.status}>
         {person.status}
       </Badge>
+      {(person.linkedin || person.github) && (
+        <div className="flex gap-4 text-primary text-sm font-medium">
+          {person.linkedin && (
+            <a href={person.linkedin} target="_blank" rel="noreferrer">
+              LinkedIn profile ↗
+            </a>
+          )}
+          {person.github && (
+            <a href={person.github} target="_blank" rel="noreferrer">
+              GitHub profile ↗
+            </a>
+          )}
+        </div>
+      )}
       {evidence ? (
         <figure className="grid gap-3">
           <figcaption className="flex items-center justify-between gap-2 font-semibold">

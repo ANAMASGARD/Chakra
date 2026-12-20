@@ -1,126 +1,403 @@
+import {
+  Check,
+  FileText,
+  Plus,
+  Sheet,
+  Trash2,
+  Upload,
+  UserRound,
+  Users,
+} from "lucide-react";
 import { useState } from "react";
-import { ShineButton } from "@/components/shine";
 import { Button } from "@/components/ui/button";
-import {
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
-  Field,
-  FieldError,
-  FieldGroup,
-  FieldLabel,
-} from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import {
   NativeSelect,
   NativeSelectOption,
 } from "@/components/ui/native-select";
-import { cn } from "@/lib/utils";
-import styles from "./dashboard.module.css";
-import { type Candidate, type Interview, sources } from "./workspace";
+import {
+  blankPerson,
+  columns,
+  headers,
+  type Sheet as ImportSheet,
+  matchFiles,
+  type Person,
+  parseSheet,
+  peopleFrom,
+  problem,
+} from "./imports";
+import styles from "./interview-form.module.css";
 
-export type NewCandidate = Pick<Candidate, "name" | "interviewId" | "source">;
+function FileField({
+  label,
+  value,
+  onChange,
+  optional,
+}: {
+  label: string;
+  value: File | string;
+  onChange: (v: File | string) => void;
+  optional?: boolean;
+}) {
+  return (
+    <div className="grid min-w-0 content-start gap-2">
+      <span className="text-sm font-medium">
+        {label}{" "}
+        {optional && (
+          <span className="text-muted-foreground font-normal">(optional)</span>
+        )}
+      </span>
+      <label className={styles.upload}>
+        <input
+          aria-label={label}
+          type="file"
+          accept=".pdf,application/pdf"
+          className="sr-only"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) onChange(file);
+            e.target.value = "";
+          }}
+        />
+        {value ? <FileText size={18} /> : <Upload size={17} />}
+        <span className="min-w-0 truncate">
+          {value
+            ? typeof value === "string"
+              ? "Replace linked PDF"
+              : value.name
+            : "Choose PDF · Up to 4 MB"}
+        </span>
+      </label>
+      {typeof value === "string" && value && (
+        <Input
+          aria-label={`${label} link`}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      )}
+      {value && (
+        <button
+          type="button"
+          className="text-xs cursor-pointer text-muted-foreground underline justify-self-start"
+          onClick={() => onChange("")}
+        >
+          Remove
+        </button>
+      )}
+    </div>
+  );
+}
 
 export function CandidateForm({
-  interviews,
-  defaultRole,
-  onCreate,
-  onAdd,
+  people,
+  onChange,
+  authorized,
+  onAuthorize,
 }: {
-  interviews: Interview[];
-  defaultRole?: string;
-  onCreate: () => void;
-  onAdd: (input: NewCandidate) => void;
+  people: Person[];
+  onChange: (p: Person[]) => void;
+  authorized: boolean;
+  onAuthorize: (b: boolean) => void;
 }) {
-  const [error, setError] = useState(false);
+  const [bulk, setBulk] = useState(people.length > 1);
+  const [sheet, setSheet] = useState<ImportSheet>();
+  const [error, setError] = useState("");
+  const [selected, select] = useState(0);
+  const current = people[selected] ?? people[0];
+  const index = people.indexOf(current);
+  function replace(next: Person[], position = 0) {
+    if (next.length > 100) {
+      setError("Use up to 100 candidates per import.");
+      return;
+    }
+    onChange(next.length ? next : [blankPerson()]);
+    select(position);
+    setError("");
+  }
+  function edit(values: Partial<Person>) {
+    replace(
+      people.map((p) => (p === current ? { ...p, ...values } : p)),
+      index,
+    );
+  }
+  const existing = people.filter(({ id, ...p }) =>
+    Object.values(p).some(Boolean),
+  );
+  async function readSheet(file: File) {
+    try {
+      if (file.size > 1048576) throw Error("Use a CSV smaller than 1 MB.");
+      const parsed = parseSheet(await file.text());
+      if (parsed.rows.length + existing.length > 100)
+        throw Error("Keep each batch to 100 people or fewer.");
+      setSheet(parsed);
+      setError("");
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+  const warning = people.map((p) => problem(p, people));
   return (
-    <DialogContent
-      className={cn(styles.panel, "max-h-[90dvh] overflow-y-auto sm:max-w-md")}
-    >
-      <DialogHeader>
-        <DialogTitle>Add candidate</DialogTitle>
-        <DialogDescription>
-          {interviews.length
-            ? "Add a candidate to the sample pipeline. No invitation will be sent."
-            : "Create an active interview before adding a candidate."}
-        </DialogDescription>
-      </DialogHeader>
-      {interviews.length ? (
-        <form
-          className="grid gap-6"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const data = new FormData(e.currentTarget);
-            const name = String(data.get("name")).trim();
-            if (!name) {
-              setError(true);
-              e.currentTarget.querySelector("input")?.focus();
-              return;
-            }
-            onAdd({
-              name,
-              interviewId: String(data.get("interviewId")),
-              source: data.get("source") as Candidate["source"],
-            });
+    <section className="col-span-full grid gap-4 min-w-0">
+      <div className={styles.choices}>
+        <button
+          type="button"
+          aria-pressed={!bulk}
+          disabled={people.length > 1}
+          onClick={() => {
+            setBulk(false);
+            setSheet(undefined);
           }}
         >
-          <FieldGroup>
-            <Field data-invalid={error}>
-              <FieldLabel htmlFor="candidate-name">Full name</FieldLabel>
-              <Input
-                required
-                id="candidate-name"
-                name="name"
-                maxLength={80}
-                aria-invalid={error}
-                onChange={() => setError(false)}
+          <UserRound />
+          One candidate
+        </button>
+        <button type="button" aria-pressed={bulk} onClick={() => setBulk(true)}>
+          <Users />
+          Bulk import
+        </button>
+      </div>
+      {bulk && (
+        <div className="grid gap-3">
+          <div className="text-sm text-muted-foreground">
+            Import a Forms export with one person per row, or select several
+            résumés. Match PDFs by filename or email.{" "}
+            <a
+              className="underline text-primary"
+              href="/interview-candidates.csv"
+              download
+            >
+              CSV template
+            </a>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <label className={styles.upload}>
+              <Sheet size={17} />
+              Import CSV
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                className="sr-only"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) readSheet(f);
+                  e.target.value = "";
+                }}
               />
-              {error && <FieldError>Enter a candidate name.</FieldError>}
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="candidate-interview">Interview</FieldLabel>
-              <NativeSelect
-                className="w-full"
-                id="candidate-interview"
-                name="interviewId"
-                defaultValue={defaultRole}
-                required
-              >
-                {interviews.map((i) => (
-                  <NativeSelectOption key={i.id} value={i.id}>
-                    {i.role}
-                  </NativeSelectOption>
+            </label>
+            <label className={styles.upload}>
+              <FileText size={17} />
+              Add PDFs
+              <input
+                type="file"
+                multiple
+                accept=".pdf,application/pdf"
+                className="sr-only"
+                disabled={!!sheet}
+                onChange={(e) => {
+                  if (e.target.files?.length)
+                    replace(matchFiles(existing, Array.from(e.target.files)));
+                  e.target.value = "";
+                }}
+              />
+            </label>
+          </div>
+          {sheet && (
+            <div className="grid gap-3 rounded-xl border bg-muted/40 p-4">
+              <strong>Match columns · {sheet.rows.length} rows</strong>
+              <div className="grid gap-3 sm:grid-cols-3">
+                {columns.map((key) => (
+                  <label htmlFor={key} className={styles.label} key={key}>
+                    {headers[key]}
+                    <NativeSelect
+                      id={key}
+                      className="w-full"
+                      value={sheet.mapping[key] ?? ""}
+                      onChange={(e) =>
+                        setSheet({
+                          ...sheet,
+                          mapping: {
+                            ...sheet.mapping,
+                            [key]:
+                              e.target.value === ""
+                                ? undefined
+                                : Number(e.target.value),
+                          },
+                        })
+                      }
+                    >
+                      <NativeSelectOption value="">Skip</NativeSelectOption>
+                      {sheet.head.map((h, i) => (
+                        <NativeSelectOption key={String(i)} value={i}>
+                          {h}
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
+                  </label>
                 ))}
-              </NativeSelect>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="candidate-source">Source</FieldLabel>
-              <NativeSelect
-                className="w-full"
-                id="candidate-source"
-                name="source"
-              >
-                {sources.map((source) => (
-                  <NativeSelectOption key={source}>{source}</NativeSelectOption>
-                ))}
-              </NativeSelect>
-            </Field>
-          </FieldGroup>
-          <DialogFooter>
-            <DialogClose render={<Button variant="ghost" type="button" />}>
-              Cancel
-            </DialogClose>
-            <ShineButton type="submit">Add candidate</ShineButton>
-          </DialogFooter>
-        </form>
-      ) : (
-        <ShineButton onClick={onCreate}>Create interview</ShineButton>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => setSheet(undefined)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  disabled={existing.length + sheet.rows.length > 100}
+                  onClick={() => {
+                    replace(
+                      [...existing, ...peopleFrom(sheet)],
+                      existing.length,
+                    );
+                    setSheet(undefined);
+                  }}
+                >
+                  Add {sheet.rows.length} rows
+                </Button>
+              </div>
+            </div>
+          )}
+          {error && (
+            <p role="alert" className="text-destructive">
+              {error}
+            </p>
+          )}
+        </div>
       )}
-    </DialogContent>
+      <div className={styles.peopleGrid}>
+        {bulk && (
+          <div className="min-w-0 flex flex-col gap-2">
+            <div className="flex items-center justify-between text-sm font-medium">
+              {people.length} candidates
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={people.length >= 100}
+                onClick={() =>
+                  replace([...people, blankPerson()], people.length)
+                }
+              >
+                <Plus />
+                Add
+              </Button>
+            </div>
+            <div className={styles.roster}>
+              {people.map((p, i) => (
+                <button
+                  key={p.id}
+                  aria-pressed={p === current}
+                  type="button"
+                  onClick={() => select(i)}
+                >
+                  <span className="truncate">
+                    {i + 1}. {p.name || p.email || "New candidate"}
+                  </span>
+                  {warning[i] ? (
+                    <span className="text-xs">Check</span>
+                  ) : (
+                    <Check size={16} />
+                  )}
+                </button>
+              ))}
+            </div>
+            {warning[index] && (
+              <span className="text-xs text-muted-foreground">
+                {warning[index]}
+              </span>
+            )}
+          </div>
+        )}
+        <div className="grid gap-4 min-w-0 content-start">
+          {bulk && (
+            <div className="flex items-center justify-between">
+              <strong>Candidate {index + 1}</strong>
+              <Button
+                variant="ghost"
+                type="button"
+                size="sm"
+                onClick={() => replace(people.filter((p) => p !== current))}
+              >
+                <Trash2 />
+                Remove
+              </Button>
+            </div>
+          )}
+          <div className={styles.pair}>
+            <label htmlFor="person-name" className={styles.label}>
+              Full name
+              <Input
+                id="person-name"
+                value={current.name}
+                placeholder="Priya Shah"
+                maxLength={120}
+                autoComplete="off"
+                onChange={(e) => edit({ name: e.target.value })}
+              />
+            </label>
+            <label htmlFor="person-email" className={styles.label}>
+              Email address
+              <Input
+                id="person-email"
+                value={current.email}
+                placeholder="priya@example.com"
+                inputMode="email"
+                autoComplete="off"
+                onChange={(e) => edit({ email: e.target.value })}
+              />
+            </label>
+          </div>
+          <div className={styles.pair}>
+            <FileField
+              label="Résumé"
+              value={current.resume}
+              onChange={(resume) => edit({ resume })}
+            />
+            <FileField
+              label="LinkedIn PDF"
+              optional
+              value={current.profile}
+              onChange={(profile) => edit({ profile })}
+            />
+          </div>
+          <div className={styles.pair}>
+            <label htmlFor="person-github" className={styles.label}>
+              GitHub URL (optional)
+              <Input
+                id="person-github"
+                placeholder="https://github.com/…"
+                value={current.github}
+                onChange={(e) => edit({ github: e.target.value.trim() })}
+              />
+            </label>
+            <label htmlFor="person-linkedin" className={styles.label}>
+              LinkedIn URL (optional)
+              <Input
+                id="person-linkedin"
+                placeholder="https://linkedin.com/in/…"
+                value={current.linkedin}
+                onChange={(e) => edit({ linkedin: e.target.value.trim() })}
+              />
+            </label>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Chakra uses résumé text, public GitHub projects and the optional
+            profile PDF. The LinkedIn URL is for your reference.
+          </p>
+        </div>
+      </div>
+      <label className="flex gap-3 text-sm rounded-xl bg-muted/60 p-3 items-start cursor-pointer">
+        <input
+          className="size-4 shrink-0 mt-0.5 accent-primary"
+          type="checkbox"
+          checked={authorized}
+          onChange={(e) => onAuthorize(e.target.checked)}
+        />
+        I have permission to process these materials and send relevant text to
+        OpenAI for interview personalization.
+      </label>
+    </section>
   );
 }

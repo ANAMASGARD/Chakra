@@ -3,7 +3,6 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 import { Dashboard } from "./dashboard";
 import styles from "./dashboard.module.css";
-import { sampleWorkspace } from "./sample-workspace";
 
 export const metadata = { title: "Recruiter dashboard | Chakra" };
 
@@ -13,7 +12,11 @@ async function ProtectedDashboard({ children }: { children: React.ReactNode }) {
   const today = new Date().toISOString().slice(0, 10);
   return (
     <div data-recruiter="" className={styles.shell}>
-      <Dashboard initial={sampleWorkspace(today)}>{children}</Dashboard>
+      <Dashboard
+        initial={{ today, interviews: [], candidates: [], activity: [] }}
+      >
+        {children}
+      </Dashboard>
     </div>
   );
 }

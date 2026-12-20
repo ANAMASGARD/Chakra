@@ -4,9 +4,9 @@ Memory for humans and coding agents: what exists today, why we chose it, and wha
 
 ## Product direction (context)
 
-Chakra is an **AI voice interviewer** for structured first-round technical screens. Recruiters define role, duration, and rubric; candidates join via a link; evaluations should be **evidence-backed** (transcript quotes, consistent rubric). Target split (see root `AGENTS.md`): **`web/`** Next.js UI, **`api/`** FastAPI for auth/consent/tokens/state/reports (planned), **`agent/`** LiveKit worker `chakra` for voice.
+Chakra is an **AI voice interviewer** for structured first-round technical screens. Recruiters define a role, duration and rubric. Candidates register through an invitation link. The goal is to support every evaluation with timestamped evidence and leave the hiring decision to a recruiter.
 
-This log only covers work **completed in the repo** so far; voice pipeline and FastAPI persistence are largely still ahead.
+**Current scope, 2026-12-20.** [Chakra](https://chakra.superacharya.com) runs on Vercel. Next.js and FastAPI support interview setup, candidate imports, personalization, invitations and email verification. Registration is the end of the current candidate flow. Voice, recording and evidence-backed reports remain ahead.
 
 ---
 
@@ -53,7 +53,7 @@ We use **Drizzle** (`drizzle-orm@rc`, `drizzle-kit@rc`) in **`web/`** with the *
 - Push in dev: `cd web && npm run db:push` (uses unpooled URL in `drizzle.config.ts`)
 - Runtime: `getDb()` in `web/db/index.ts`
 
-FastAPI may use its own Python driver/ORM later; the **current** typed SQL layer for the Next.js app is Drizzle.
+FastAPI uses psycopg and a separate `chakra` schema for interviews and pgvector passages. Drizzle owns the web development probe. Both web probes write test data and are disabled on Vercel.
 
 ### Agent tooling preference (Cursor)
 
@@ -118,7 +118,7 @@ Replaced the dashboard placeholder with six routes under the existing Clerk-prot
 | `/dashboard/reviews` | Check a rubric score against a timestamped sample answer and mark the interview reviewed. Missing transcript evidence is flagged as insufficient. |
 | `/dashboard/settings` | Manage the Clerk profile and choose light or dark mode. The browser remembers the theme. |
 
-**Data boundary.** The six views share one typed sample workspace. Adding a candidate or marking an interview reviewed updates the relevant lists and metrics as the recruiter navigates. Reloading resets those changes. The preview sends no invitations and makes no hiring decisions.
+**Original data boundary.** This milestone used a typed sample workspace that reset on reload. Milestone 6 replaced the sample interviews and candidates with recruiter-owned records.
 
 **UI components.** The dashboard uses shadcn/ui, Recharts for trends, Dashboardcn for the funnel and progress bars, and Bklit UI for the gauge. The landing page and dashboard share the same shine effect for primary actions.
 
@@ -132,9 +132,49 @@ Recruiters now create and edit interviews in a three-step dialog. The form keeps
 2. **Rubric** — Choose suggested skills based on the role, enter custom criteria or paste one per line. The editor removes duplicates and includes the last typed skill even if the recruiter skips **Add**.
 3. **Review** — Check the setup and jump back to edit either section. A title is enough to save a draft at any step. Activation also requires at least one skill. Editing a paused interview keeps it paused.
 
-Saving a new interview or draft opens `/dashboard/interviews`. Changes stay in the sample workspace until reload. The preview sends no invitations, collects no consent and records no audio.
+Saving a new interview or draft opens `/dashboard/interviews`. This first version stored changes in the sample workspace. The preview collects no recording consent and records no audio.
 
 **Verification.** The production build, TypeScript and dashboard lint passed. Browser checks with a mock recruiter covered mobile and desktop layouts, both themes, keyboard navigation, validation, drafts, activation and edits. Axe reported no violations across the three steps. Full web lint still reports 35 existing errors in shared components, a hook and generated build output.
+
+### 6. Interview persistence and candidate imports (2026-12-20)
+
+The [recruiter dashboard](https://chakra.superacharya.com/dashboard/interviews) now loads interviews and candidates from FastAPI. The browser sends the recruiter's Clerk token through `/api/v1/*`. FastAPI verifies the token and its authorized origin, scopes reads and writes to the recruiter, checks revisions to avoid overwriting edits and recognizes repeated save requests.
+
+| Mode | Recruiter setup | Candidate access |
+| --- | --- | --- |
+| General | Paste the shared test and rubric. Activate the interview to get one public link. | Enter a name and email, then verify the email. |
+| Personalized | Use a common role and rubric for one or more candidates. Supply each person's name, email and résumé, and confirm permission to process the materials. | Each link becomes available after that résumé is processed. The code goes to the email supplied by the recruiter. |
+
+The personalized flow adds a **Candidates** step and keeps the single-person form available alongside bulk import. Recruiters can upload multiple PDFs or map up to 100 rows from a Google Forms or Microsoft Forms CSV export. The [example CSV](web/public/interview-candidates.csv) shows how to match local files by name. Shared Google Drive, OneDrive and SharePoint links must allow direct PDF downloads. The limits are 1 MB per CSV and 4 MB and 30 pages per PDF.
+
+Drafts, activation, edits, duplication, pinning, pausing, archiving and restoring now survive a reload. The dashboard refreshes during processing and offers retries or replacement files when a source fails. Analytics counts candidates when they are added. Review actions and the activity feed still use local state.
+
+### 7. Candidate context and retention (2026-12-20)
+
+- FastAPI stores uploaded PDFs in the private Neon `uploads` bucket. Workers extract text from the résumé and optional LinkedIn profile PDF. The LinkedIn URL is a reference only. GitHub enrichment reads public, non-fork repository names, languages and descriptions.
+- PostgreSQL tracks each source independently. Workers claim jobs with expiring leases, retry transient failures and keep a failed optional source from blocking a ready résumé.
+- OpenAI `text-embedding-3-small` produces 1,536-dimensional vectors. Each passage retains its source and page or repository. The internal `processing.session_context(session, question)` checks the verified session and active interview before returning up to five passages for that candidate. General interviews return only the shared setup. Treat candidate materials as untrusted background. Scores will require evidence from the actual interview.
+- Archiving invalidates existing links immediately. Restoring within 30 days cancels the scheduled purge. After that window, cleanup removes personalization sources, vectors, profile references and associated files while keeping candidate names and email addresses. Unclaimed uploads expire after a day.
+
+### 8. Invitations and registration (2026-12-20)
+
+Activating an interview opens **Invite candidates**. Recruiters can copy a link, share it on WhatsApp or email it through Resend. The invitation token travels in the URL fragment on `/invite`. The candidate page confirms the interview details and completes registration without requiring a Clerk account.
+
+Resend verified `chakra.superacharya.com` for sending. The API uses a domain-restricted sending key and two published templates, `chakra-interview-invite` and `chakra-verification-code`. Both send from `Chakra <interviews@chakra.superacharya.com>`. Email retries reuse the same request key to prevent duplicate sends. The API limits sends, stores a keyed digest of each code, allows five attempts within ten minutes and issues a one-hour HTTP-only registration cookie after verification.
+
+### 9. Production deployment and verification (2026-12-20)
+
+| Service | Configuration |
+| --- | --- |
+| [Website](https://chakra.superacharya.com) | Vercel project `chakra-web`, root `web/`. Cloudflare publishes the DNS-only CNAME recommended by Vercel. The previous `chakra-web-two.vercel.app` address permanently redirects to the same path on the primary domain. |
+| [FastAPI health](https://chakra-api.vercel.app/api/health) | Vercel project `chakra-api`, root `api/`. Next.js forwards `/api/v1/*` to FastAPI. The first entry in `WEB_ORIGIN` sets the email link origin. |
+| Processing | Submissions start work immediately. The authenticated Vercel cron runs `/internal/maintenance` daily at 02:00 UTC. The standalone worker in [the API guide](api/README.md) handles more frequent retries and cleanup when running. |
+
+**Domain checks.** Both authoritative Cloudflare nameservers and public resolvers returned the Vercel record. The development machine had cached a negative DNS result. Clearing its resolver cache restored access. A clean Chrome session loaded the homepage, sign-up and invitation pages over HTTPS. Opening the protected interview list redirected to sign-in. The workspace API rejected an unauthenticated request with HTTP 401.
+
+**Automated checks.** A clean copy of the staged files passed `npm ci`, full Biome lint, three frontend tests and the Next.js production build. The build included the production API rewrite. Formatting the shared UI components and excluding nested Next.js output resolved the earlier lint failures. Ruff checks and formatting passed. Seven API tests passed against disposable PostgreSQL with pgvector, covering ownership, registration, source failures, candidate isolation, archive cleanup and provider contracts.
+
+**Email checks.** The local FastAPI flow sent both templates to Resend's delivery simulator. Both were delivered with the expected HTML and plain text. Repeating an invitation returned the same email ID. The delivered code established a registration session and a second use was rejected. No real candidate was emailed.
 
 ---
 
@@ -147,10 +187,14 @@ Saving a new interview or draft opens `/dashboard/interviews`. Changes stay in t
 | `web/public/landing/` | Chakra wordmark, hero ornament, and technology logos |
 | `web/app/dashboard/` | Protected recruiter routes, sidebar, forms, dialogs and shared workspace state |
 | `web/app/dashboard/interview-form.tsx`, `rubric-editor.tsx`, `interview-preview.tsx` | Interview setup, skill selection, candidate preview and recruiter review |
-| `web/app/dashboard/workspace.ts`, `sample-workspace.ts` | Interview and candidate types, derived metrics and fictional records |
+| `web/app/dashboard/workspace.ts`, `dashboard.tsx`, `api.ts` | Interview and candidate types, metrics, recruiter workspace refresh and authenticated requests |
+| `web/app/dashboard/candidate-form.tsx`, `imports.ts`, `share.tsx` | Individual and bulk imports, processing status, retries and invitation sharing |
+| `web/app/invite/page.tsx` | Public invitation, email verification and registration |
 | `web/components/ui/`, `web/components/charts/`, `web/components/shine.tsx` | Shared controls, charts and primary actions |
 | `web/public/dashboard/` | Sample candidate portraits |
-| `api/` | FastAPI stub (`GET /api/health` only) — planned owner of tokens, consent, reports |
+| `api/main.py`, `security.py`, `interviews.py`, `invitations.py` | FastAPI routes, Clerk verification, recruiter operations and candidate access |
+| `api/database.py`, `schema.sql`, `materials.py`, `processing.py` | Neon schema, private storage, source processing, retrieval and cleanup |
+| `api/test_interviews.py`, `web/tests/candidate-import.test.ts` | API integration tests and CSV import tests |
 | `agent/` | LiveKit agent (Python) — voice pipeline |
 | `neon.ts` | Neon IaC (buckets, branch policy); `neon deploy` at repo root |
 | `.neon` | Local link to the Neon project and branch |
@@ -161,6 +205,8 @@ Saving a new interview or draft opens `/dashboard/interviews`. Changes stay in t
 
 ## Environment and secrets (agents: do not commit or print)
 
+- See [the API setup guide](api/README.md) and [variable names](api/.env.example). Keep database, storage, OpenAI, Resend, OTP and cron secrets server-side. Vercel uses the `CHAKRA_AWS_*` names for API storage. Keep `.env.local`, `.neon` and `.vercel/` out of Git.
+- Set `CHAKRA_API_URL` before building the web app. Production uses `https://chakra-api.vercel.app`. The local default is `http://127.0.0.1:8000`.
 - **`web/.env.local`:** `NEXT_PUBLIC_CLERK_*`, `CLERK_SECRET_KEY`, `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, Neon branch vars, Object Storage `AWS_*` vars.
 - **Root `.env.local`:** may exist after `neon deploy`; web app reads **`web/.env.local`** when running from `web/`.
 - Refresh Neon: `npx neon@latest env pull --file web/.env.local` from repo root (after `neon link` / branch checkout).
@@ -176,7 +222,8 @@ Saving a new interview or draft opens `/dashboard/interviews`. Changes stay in t
 | `2633955` | Neon link, `neon.ts`, Drizzle, health routes, README Neon section |
 | `7c651a2` | Responsive homepage, Clerk account actions, and interactive sample scorecard |
 | `0c03b29` | Recruiter navigation, interviews, candidate pipeline, reviews, analytics and settings |
-| `feat(web): guide recruiters through interview creation` | Three-step interview setup, rubric editor, candidate preview and draft activation |
+| `a05ee8d` | Three-step interview setup, rubric editor, candidate preview and draft activation |
+| `feat: personalize interviews and verify candidate invitations` | Recruiter persistence, candidate imports, pgvector retrieval, Resend registration and Vercel deployment |
 
 Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
@@ -184,23 +231,17 @@ Remote: `https://github.com/ANAMASGARD/Chakra.git` (branch `main`).
 
 ## Not done yet (intentional gaps)
 
-- **Interview setup** — persist drafts, role context, duration, rubric and status through authorized FastAPI endpoints. Validate activation on the server and generate shareable candidate links.
-- **Recruiter data** — connect candidates, invitations and review decisions to FastAPI and derive analytics from recorded events.
-- **Interview reports** — the homepage scorecard and dashboard reviews use local examples. Live scoring and transcript verification still need the interview and reporting APIs.
-- **FastAPI ↔ Clerk verification**, room tokens, interview state, checkpoints, reports (per `AGENTS.md`).
-- **LiveKit agent** end-to-end with Gnani stack in production room.
-- **Production Vercel** env: copy Neon + Clerk vars; no secrets in repo.
-- **Drizzle migrations workflow** — currently `db:push` for dev; move to `generate` + `migrate` when schema stabilizes.
-- **Clerk user → Neon rows** — no `users` table synced to Clerk IDs yet (only `db_health_checks` probe).
-- **Object storage** — health probe only; no upload UX or retention policy in app code.
+- The deployed app uses Clerk development credentials. A full signed-in production run with a real inbox is still pending.
+- The hosted API and daily maintenance job are deployed. A continuously running hosted processing worker and delivery-event tracking remain open.
+- Recording consent, room tokens, LiveKit voice, reconnect recovery, transcript evidence, scoring and persisted recruiter decisions remain open. The homepage scorecard is illustrative.
+- Plan versioned migrations for the FastAPI schema and the separate Drizzle schema before evolving production data.
 
 ---
 
 ## Suggested next steps for agents
 
-1. Design **domain schema** (orgs, roles, interviews, sessions, turns, rubric scores) in `web/db/schema.ts` or split migration ownership with `api/` per architecture decision.
-2. Protect recruiter APIs with **`auth()`** / `auth.protect()` and pass Clerk JWT to FastAPI when that layer exists.
-3. Keep **`neon checkout <feature> --create`** for risky schema experiments on a branch before touching `production`.
-4. After schema changes: `npm run db:push` (or migrations) and re-run `npm run lint && npm run build` in `web/`.
+1. Exercise the hosted flow from recruiter sign-in to registration using a controlled candidate account. Confirm that a second candidate cannot access the first candidate's materials.
+2. Require explicit recording consent before issuing a LiveKit room token. Dispatch the `chakra` worker and pass only the verified participant's session context to the Gnani and OpenAI pipeline.
+3. Save each completed turn once, preserve the original deadline across reconnects and attach timestamped candidate quotes to rubric scores.
 
 When you complete a milestone, add a dated subsection under **What was implemented** and update **Not done yet**.

@@ -30,6 +30,11 @@ import s from "./candidates.module.css";
 
 const pageSize = 6;
 const stages: Candidate["status"][] = [
+  "Ready",
+  "Registered",
+  "Processing",
+  "Needs attention",
+  "Expired",
   "Invited",
   "In progress",
   "Review needed",

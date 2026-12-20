@@ -53,7 +53,7 @@ export function PageHeading({
           {action && (
             <ShineButton onClick={() => show({ type: action })}>
               <Plus data-icon="inline-start" />
-              {action === "add" ? "Add candidate" : "Create interview"}
+              {action === "add" ? "Invite candidates" : "Create interview"}
             </ShineButton>
           )}
         </div>

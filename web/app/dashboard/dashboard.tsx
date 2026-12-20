@@ -1,8 +1,15 @@
 "use client";
 
 import { useRouter, useSearchParams } from "next/navigation";
-import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
-import { Badge } from "@/components/ui/badge";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
@@ -13,12 +20,14 @@ import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
 import { toast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
 import { ActivityList, PipelineDetails } from "./activity";
-import { CandidateForm, type NewCandidate } from "./candidate-form";
+import { prepare, useApi } from "./api";
 import { CandidateDetails } from "./candidates";
 import styles from "./dashboard.module.css";
+import type { Person } from "./imports";
 import { InterviewForm } from "./interview-form";
 import type { InterviewAction } from "./interviews";
 import { RecruiterSidebar, SearchDialog } from "./navigation";
+import { InvitePanel } from "./share";
 import {
   type Activity,
   type Candidate,
@@ -70,6 +79,46 @@ export function Dashboard({
   const [interviews, setInterviews] = useState(initial.interviews);
   const [candidates, setCandidates] = useState(initial.candidates);
   const [activity, setActivity] = useState(initial.activity);
+  const api = useApi();
+  const [busy, setBusy] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState("");
+  const latest = useRef(0);
+  const refresh = useCallback(async () => {
+    const n = ++latest.current;
+    try {
+      const data =
+        await api<Pick<Workspace, "interviews" | "candidates">>("workspace");
+      if (n !== latest.current) return;
+      setInterviews(data.interviews);
+      setCandidates(data.candidates);
+      setLoaded(true);
+      setError("");
+    } catch (e) {
+      if (n === latest.current) setError((e as Error).message);
+    }
+  }, [api]);
+  useEffect(() => {
+    void refresh();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [refresh]);
+  const pending = candidates.some(
+    (c) =>
+      c.materials?.some(
+        (m) => m.state === "pending" || m.state === "running",
+      ) &&
+      interviews.some((i) => i.id === c.interviewId && i.status === "Active"),
+  );
+  useEffect(() => {
+    const interval = window.setInterval(
+      () => {
+        if (!document.hidden) void refresh();
+      },
+      pending ? 3000 : 30000,
+    );
+    return () => window.clearInterval(interval);
+  }, [pending, refresh]);
   const { dark, change } = useAppearance();
   const roles = new Map(interviews.map((i) => [i.id, i]));
   const pipeline = getPipeline(candidates);
@@ -103,68 +152,77 @@ export function Dashboard({
     toast.add({ title: text, type: "success" });
   }
 
-  function save(input: InterviewInput) {
+  async function persist(item: Interview, people: Person[] = []) {
+    const { token: _, ...fields } = item;
+    setBusy("Saving…");
+    try {
+      const rows = await prepare(api, people, setBusy);
+      setBusy("Saving…");
+      await api("interviews", {
+        requestId: crypto.randomUUID(),
+        interview: { ...fields, people: rows },
+      });
+      await refresh();
+    } finally {
+      setBusy("");
+    }
+  }
+  async function save(input: InterviewInput, people: Person[], id: string) {
     const item = panel?.type === "form" ? panel.item : undefined;
-    const next = {
+    const next: Interview = {
+      ...item,
       ...input,
       pinned: item?.pinned ?? false,
-      id: item?.id ?? crypto.randomUUID(),
+      id,
     };
-    setInterviews((list) => [next, ...list.filter((i) => i.id !== next.id)]);
-    let result = item ? "updated" : "created";
-    if (next.status === "Draft") result = "draft saved";
-    else if (item?.status === "Draft") result = "activated";
-    notify(`${next.role} ${result}`);
-    setPanel(null);
-    if (!item && panel?.type === "form") router.push("/dashboard/interviews");
+    await persist(next, people);
+    notify(
+      next.role +
+        (next.status === "Draft"
+          ? " draft saved"
+          : item
+            ? " updated"
+            : " created"),
+    );
+    const invite =
+      next.status === "Active" &&
+      (!item || item.status === "Draft" || people.length > 0);
+    setPanel(invite ? { type: "share", id: next.id } : null);
+    if (!item) router.push("/dashboard/interviews");
   }
 
   function manage(action: InterviewAction, item: Interview) {
-    if (action === "edit") return edit(item);
+    if (action === "share") return setPanel({ type: "share", id: item.id });
     if (action === "candidates")
       return router.push(
         `/dashboard/candidates?role=${encodeURIComponent(item.id)}`,
       );
-    if (action === "duplicate") {
-      save({
-        ...item,
-        role: `${item.role.slice(0, 73)} (copy)`,
-        status: "Draft",
-      });
-      return;
-    }
-    if (action === "toggle" && item.status === "Draft") return edit(item);
+    if (action === "edit" || (action === "toggle" && item.status === "Draft"))
+      return edit(item);
     const next = { ...item };
-    let update: string;
-    if (action === "pin") {
-      next.pinned = !item.pinned;
-      update = next.pinned ? "pinned" : "unpinned";
-    } else if (action === "toggle") {
+    if (action === "duplicate") {
+      next.id = crypto.randomUUID();
+      next.revision = 0;
+      next.role = `${item.role.slice(0, 73)} (copy)`;
+      next.status = "Draft";
+      next.pinned = false;
+    } else if (action === "pin") next.pinned = !item.pinned;
+    else if (action === "toggle")
       next.status = item.status === "Active" ? "Paused" : "Active";
-      update = next.status === "Active" ? "resumed" : "paused";
-    } else {
+    else {
+      if (
+        item.status !== "Archived" &&
+        !window.confirm(
+          "Archive this interview? Links will stop working. Personalization data will be deleted after 30 days.",
+        )
+      )
+        return;
       next.status = item.status === "Archived" ? "Draft" : "Archived";
       next.pinned = false;
-      update = next.status === "Draft" ? "restored as a draft" : "archived";
     }
-    setInterviews((list) => list.map((i) => (i.id === next.id ? next : i)));
-    notify(`${item.role} ${update}`);
-  }
-
-  function addCandidate(input: NewCandidate) {
-    const person: Candidate = {
-      ...input,
-      id: crypto.randomUUID(),
-      invitedAt: initial.today,
-      status: "Invited",
-    };
-    setCandidates((list) => [person, ...list]);
-    notify(
-      `${person.name} added to ${roles.get(person.interviewId)?.role}`,
-      "invited",
-    );
-    setPanel(null);
-    router.push("/dashboard/candidates");
+    void persist(next)
+      .then(() => notify(`${next.role} updated`))
+      .catch((e) => toast.add({ type: "error", title: e.message }));
   }
 
   function markReviewed(person: Candidate) {
@@ -181,88 +239,104 @@ export function Dashboard({
         { "--sidebar-width": "clamp(13.5rem,18.1vw,17rem)" } as CSSProperties
       }
     >
-      <RecruiterSidebar openSearch={() => setPanel({ type: "search" })} />
-      <SidebarInset className="min-w-0">
-        <div className={styles.workspace}>
-          <WorkspaceContext
-            value={{
-              today: initial.today,
-              interviews,
-              candidates,
-              activity,
-              roles,
-              pipeline,
-              show: setPanel,
-              openCandidate: showCandidate,
-              manage,
-              dark,
-              setDark: change,
-            }}
-          >
-            {children}
-          </WorkspaceContext>
-          <footer className="flex items-center gap-2 text-xs text-muted-foreground">
-            <Badge variant="outline">Sample data</Badge> Changes reset on
-            reload.
-          </footer>
-        </div>
-      </SidebarInset>
-      <Dialog
-        open={panel !== null}
-        onOpenChange={(open) => {
-          if (!open) setPanel(null);
+      <WorkspaceContext
+        value={{
+          today: initial.today,
+          interviews,
+          candidates,
+          activity,
+          roles,
+          pipeline,
+          show: setPanel,
+          openCandidate: showCandidate,
+          manage,
+          dark,
+          setDark: change,
         }}
       >
-        {panel?.type === "pipeline" && (
-          <PipelineDetails
-            pipeline={pipeline}
-            onOpen={() => {
-              setPanel(null);
-              router.push("/dashboard/candidates");
-            }}
-          />
-        )}
-        {panel?.type === "add" && (
-          <CandidateForm
-            interviews={interviews.filter((i) => i.status === "Active")}
-            onAdd={addCandidate}
-            defaultRole={searchParams.get("role") ?? undefined}
-            onCreate={() => setPanel({ type: "form" })}
-          />
-        )}
-        {panel?.type === "form" && (
-          <InterviewForm interview={panel.item} onSave={save} />
-        )}
-        {panel?.type === "candidate" && (
-          <CandidateDetails
-            person={panel.person}
-            role={roles.get(panel.person.interviewId)}
-            onReview={() => markReviewed(panel.person)}
-          />
-        )}
-
-        {panel?.type === "search" && (
-          <SearchDialog
-            interviews={interviews.filter((i) => i.status !== "Archived")}
-            candidates={candidates}
-            onInterview={edit}
-            onCandidate={showCandidate}
-          />
-        )}
-        {panel?.type === "activity" && (
-          <DialogContent
-            className={cn(
-              styles.panel,
-              "max-h-[85dvh] overflow-y-auto sm:max-w-md",
+        <RecruiterSidebar openSearch={() => setPanel({ type: "search" })} />
+        <SidebarInset className="min-w-0">
+          <div className={styles.workspace}>
+            {error && (
+              <p className="text-sm text-destructive" role="alert">
+                {error}{" "}
+                <Button variant="link" onClick={() => void refresh()}>
+                  Retry
+                </Button>
+              </p>
             )}
-          >
-            <DialogHeader>
-              <DialogTitle>Recent activity</DialogTitle>
-            </DialogHeader>
-            <ActivityList entries={activity} />
-          </DialogContent>
-        )}
-      </Dialog>
+            {!loaded && !error && <output>Loading interviews…</output>}
+            <div className={loaded ? "contents" : "hidden"}>{children}</div>
+          </div>
+        </SidebarInset>
+        <Dialog
+          open={panel !== null}
+          onOpenChange={(open) => {
+            if (!open && !busy) setPanel(null);
+          }}
+        >
+          {panel?.type === "pipeline" && (
+            <PipelineDetails
+              pipeline={pipeline}
+              onOpen={() => {
+                setPanel(null);
+                router.push("/dashboard/candidates");
+              }}
+            />
+          )}
+          {(panel?.type === "share" || panel?.type === "add") && (
+            <InvitePanel
+              id={
+                panel.type === "share"
+                  ? panel.id
+                  : (searchParams.get("role") ?? undefined)
+              }
+              refresh={refresh}
+            />
+          )}
+          {panel?.type === "form" && (
+            <InterviewForm
+              interview={panel.item}
+              hasPeople={candidates.some(
+                (c) =>
+                  c.interviewId === panel.item?.id && c.status !== "Expired",
+              )}
+              adding={panel.adding}
+              busy={busy}
+              onSave={save}
+            />
+          )}
+          {panel?.type === "candidate" && (
+            <CandidateDetails
+              person={panel.person}
+              role={roles.get(panel.person.interviewId)}
+              onReview={() => markReviewed(panel.person)}
+            />
+          )}
+
+          {panel?.type === "search" && (
+            <SearchDialog
+              interviews={interviews.filter((i) => i.status !== "Archived")}
+              candidates={candidates}
+              onInterview={edit}
+              onCandidate={showCandidate}
+            />
+          )}
+          {panel?.type === "activity" && (
+            <DialogContent
+              className={cn(
+                styles.panel,
+                "max-h-[85dvh] overflow-y-auto sm:max-w-md",
+              )}
+            >
+              <DialogHeader>
+                <DialogTitle>Recent activity</DialogTitle>
+              </DialogHeader>
+              <ActivityList entries={activity} />
+            </DialogContent>
+          )}
+        </Dialog>
+      </WorkspaceContext>
     </SidebarProvider>
   );
 }

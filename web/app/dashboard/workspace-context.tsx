@@ -5,7 +5,8 @@ import type { InterviewAction } from "./interviews";
 import type { Candidate, Interview, Pipeline, Workspace } from "./workspace";
 
 export type Panel =
-  | { type: "form"; item?: Interview }
+  | { type: "form"; item?: Interview; adding?: boolean }
+  | { type: "share"; id: string }
   | { type: "candidate"; person: Candidate }
   | { type: "search" | "activity" | "add" | "pipeline" };
 

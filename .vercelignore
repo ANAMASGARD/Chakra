@@ -1,0 +1,15 @@
+# CLI deployments run from the repository root for both linked projects.
+**/.env*
+**/.neon
+**/.vercel
+**/.next
+**/node_modules
+**/*.tsbuildinfo
+**/.venv
+**/.pytest_cache
+**/.ruff_cache
+**/__pycache__
+**/*.pyc
+.cursor
+agent
+api/test_*.py
